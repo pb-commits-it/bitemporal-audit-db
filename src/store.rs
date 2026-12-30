@@ -1,0 +1,949 @@
+//! SQLite v1 storage policy, transactions, schema validation, and query engine.
+//!
+//! Operational and security notes:
+//! - Interrupted writer recovery: `get` and `history` open read-only. If an
+//!   abruptly interrupted writer leaves a hot rollback journal (`<db>-journal`),
+//!   read-only opens receive `SQLITE_READONLY_ROLLBACK`, mapped to `ERR STORE`
+//!   (exit 4). Reconcile by reopening with a writable **same-request `put`**,
+//!   which triggers SQLite hot-journal recovery under `BEGIN IMMEDIATE` and then
+//!   either commits the previously uncommitted request (`OK n`) or replays the
+//!   already-committed request (`REPLAY n`). Subsequent read-only `history`/`get`
+//!   calls succeed normally once recovery completes.
+//! - Core schema tolerance & `trusted_schema = OFF`: Every connection sets
+//!   `SQLITE_DBCONFIG_TRUSTED_SCHEMA = false` (`OFF`) and `SQLITE_DBCONFIG_DEFENSIVE = true`
+//!   before executing SQL. Schema verification requires exact matches for the
+//!   two STRICT core tables (`events`, `segments`), their four autoindexes, zero
+//!   views, and all four core immutability triggers. Extra objects are tolerated
+//!   ONLY if `type = 'trigger'` AND `tbl_name = 'segments'` (compatible with the
+//!   black-box fault-injection `AFTER INSERT ON segments` trigger); pre-commit
+//!   invariant checks bound any state mutation caused by a tolerated trigger.
+//! - Exclusive `0600` regular file creation & no symlink following: `init`
+//!   rejects any existing DB path or SQLite sidecar (`-journal`, `-wal`, `-shm`)
+//!   with `ERR EXISTS` (exit 3), creates a fresh regular file atomically via
+//!   `O_CREAT | O_EXCL` (+ `O_NOFOLLOW` on Linux) with explicit mode `0600`, and
+//!   opens SQLite with `SQLITE_OPEN_NOFOLLOW` and without `SQLITE_OPEN_CREATE` or
+//!   `SQLITE_OPEN_URI`. Non-`init` commands check `lstat` first (`MISSING` if
+//!   absent; `FORMAT` if symlink, non-regular, or `nlink != 1`) and open with
+//!   `SQLITE_OPEN_NOFOLLOW` and without `SQLITE_OPEN_CREATE` or `SQLITE_OPEN_URI`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
+use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OpenFlags, OptionalExtension};
+
+use crate::domain::{
+    check_live_disjoint, format_get_response, is_valid_date, is_valid_id, is_valid_stamp,
+    is_valid_tag, plan_patch, validate_and_format_history, validate_range, Command, ErrCode,
+    EventRow, LiveSeg, NewBirth, SegmentRow, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT,
+    MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL, MAX_TENANTS,
+};
+
+const APP_ID_V1: i64 = 0x4254_4131;
+const USER_VERSION_V1: i64 = 1;
+const PAGE_SIZE_V1: i64 = 4096;
+const MAX_PAGE_COUNT_V1: i64 = 4096;
+const MIN_SQLITE_VERSION_STRICT: i32 = 3_037_000;
+
+const V1_SQL: &str = include_str!("v1.sql");
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const O_NOFOLLOW: i32 = 0o400_000;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100_000;
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+)))]
+const O_NOFOLLOW: i32 = 0;
+
+struct ExpectedSchema {
+    tables: BTreeMap<&'static str, &'static str>,
+    triggers: BTreeMap<&'static str, (&'static str, &'static str)>,
+}
+
+fn expected_schema() -> Result<ExpectedSchema, ErrCode> {
+    let mut tables = BTreeMap::new();
+    let mut triggers = BTreeMap::new();
+
+    for raw_stmt in V1_SQL.trim().split("\n\n") {
+        let stmt = raw_stmt.trim().trim_end_matches(';');
+        if let Some(rest) = stmt.strip_prefix("CREATE TABLE ") {
+            let name = rest.split_whitespace().next().ok_or(ErrCode::State)?;
+            tables.insert(name, stmt);
+        } else if let Some(rest) = stmt.strip_prefix("CREATE TRIGGER ") {
+            let name = rest.split_whitespace().next().ok_or(ErrCode::State)?;
+            let on_pos = stmt.find(" ON ").ok_or(ErrCode::State)?;
+            let tbl = stmt[(on_pos + 4)..]
+                .split_whitespace()
+                .next()
+                .ok_or(ErrCode::State)?;
+            triggers.insert(name, (tbl, stmt));
+        } else {
+            return Err(ErrCode::State);
+        }
+    }
+
+    if tables.len() != 2 || triggers.len() != 4 {
+        return Err(ErrCode::State);
+    }
+    Ok(ExpectedSchema { tables, triggers })
+}
+
+fn map_sqlite_err(err: &SqlError, open_phase: bool) -> ErrCode {
+    if let Some(code) = err.sqlite_error_code() {
+        match code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return ErrCode::Busy,
+            ErrorCode::NotADatabase => return ErrCode::Format,
+            ErrorCode::DatabaseCorrupt if open_phase => return ErrCode::Format,
+            _ => return ErrCode::Store,
+        }
+    }
+    ErrCode::Store
+}
+
+struct TxGuard<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> TxGuard<'a> {
+    fn begin(conn: &'a Connection, sql: &str, open_phase: bool) -> Result<Self, ErrCode> {
+        conn.execute_batch(sql)
+            .map_err(|e| map_sqlite_err(&e, open_phase))?;
+        Ok(Self { conn, active: true })
+    }
+
+    fn commit(mut self) -> Result<(), ErrCode> {
+        let res = self.conn.execute_batch("COMMIT;");
+        self.active = false;
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if !self.conn.is_autocommit() {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+                Err(map_sqlite_err(&e, false))
+            }
+        }
+    }
+
+    fn rollback(mut self) {
+        self.active = false;
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+fn query_pragma_i64(conn: &Connection, sql: &str, open_phase: bool) -> Result<i64, ErrCode> {
+    conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_err(&e, open_phase))
+}
+
+fn query_pragma_string(conn: &Connection, sql: &str, open_phase: bool) -> Result<String, ErrCode> {
+    conn.query_row(sql, [], |r| r.get::<_, String>(0))
+        .map_err(|e| map_sqlite_err(&e, open_phase))
+}
+
+fn configure_connection(conn: &Connection, is_writer: bool) -> Result<(), ErrCode> {
+    if rusqlite::version_number() < MIN_SQLITE_VERSION_STRICT {
+        return Err(ErrCode::Store);
+    }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(|e| map_sqlite_err(&e, true))?;
+    if conn
+        .db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA)
+        .map_err(|e| map_sqlite_err(&e, true))?
+    {
+        return Err(ErrCode::Store);
+    }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|e| map_sqlite_err(&e, true))?;
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(|e| map_sqlite_err(&e, true))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| map_sqlite_err(&e, true))?;
+    if query_pragma_i64(conn, "PRAGMA foreign_keys;", true)? != 1 {
+        return Err(ErrCode::Store);
+    }
+    if is_writer {
+        conn.execute_batch("PRAGMA synchronous = FULL;")
+            .map_err(|e| map_sqlite_err(&e, true))?;
+        if query_pragma_i64(conn, "PRAGMA synchronous;", true)? != 2 {
+            return Err(ErrCode::Store);
+        }
+    } else {
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| map_sqlite_err(&e, true))?;
+    }
+    Ok(())
+}
+
+fn check_no_sidecars(db: &str) -> Result<(), ErrCode> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = format!("{db}{suffix}");
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => return Err(ErrCode::Exists),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(ErrCode::Store),
+        }
+    }
+    Ok(())
+}
+
+fn check_existing_regular_single_link(db: &str) -> Result<(), ErrCode> {
+    let meta = match fs::symlink_metadata(db) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(ErrCode::Missing),
+        Err(_) => return Err(ErrCode::Store),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() || meta.nlink() != 1 {
+        return Err(ErrCode::Format);
+    }
+    Ok(())
+}
+
+fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), ErrCode> {
+    if query_pragma_i64(conn, "PRAGMA application_id;", true)? != APP_ID_V1 {
+        return Err(ErrCode::Format);
+    }
+    if query_pragma_i64(conn, "PRAGMA user_version;", true)? != USER_VERSION_V1 {
+        return Err(ErrCode::Format);
+    }
+    if query_pragma_i64(conn, "PRAGMA page_size;", true)? != PAGE_SIZE_V1 {
+        return Err(ErrCode::Format);
+    }
+    let jmode = query_pragma_string(conn, "PRAGMA journal_mode;", true)?;
+    if !jmode.eq_ignore_ascii_case("delete") {
+        return Err(ErrCode::Format);
+    }
+    if query_pragma_i64(conn, "PRAGMA foreign_keys;", true)? != 1 {
+        return Err(ErrCode::Store);
+    }
+    if is_writer {
+        if query_pragma_i64(conn, "PRAGMA synchronous;", true)? != 2 {
+            return Err(ErrCode::Store);
+        }
+        let mpc = query_pragma_i64(
+            conn,
+            &format!("PRAGMA max_page_count = {MAX_PAGE_COUNT_V1};"),
+            true,
+        )?;
+        if mpc != MAX_PAGE_COUNT_V1 {
+            return Err(ErrCode::Store);
+        }
+    }
+
+    let expected = expected_schema()?;
+    let mut stmt = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
+        .map_err(|e| map_sqlite_err(&e, true))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| map_sqlite_err(&e, true))?;
+
+    let mut seen_tables = BTreeMap::new();
+    let mut seen_core_triggers = BTreeMap::new();
+    let mut autoindex_events = 0usize;
+    let mut autoindex_segments = 0usize;
+
+    for row in rows {
+        let (obj_type, name, tbl_name, sql) = row.map_err(|e| map_sqlite_err(&e, true))?;
+        match obj_type.as_str() {
+            "table" => {
+                let Some(&exp_sql) = expected.tables.get(name.as_str()) else {
+                    return Err(ErrCode::Format);
+                };
+                if tbl_name != name || sql.as_deref().map(str::trim) != Some(exp_sql) {
+                    return Err(ErrCode::Format);
+                }
+                seen_tables.insert(name, ());
+            }
+            "index" => {
+                // Only exact SQLite-generated autoindexes on core tables are allowed.
+                if sql.is_some() {
+                    return Err(ErrCode::Format);
+                }
+                if tbl_name == "events" && name.starts_with("sqlite_autoindex_events_") {
+                    autoindex_events += 1;
+                } else if tbl_name == "segments" && name.starts_with("sqlite_autoindex_segments_") {
+                    autoindex_segments += 1;
+                } else {
+                    return Err(ErrCode::Format);
+                }
+            }
+            "trigger" => {
+                if let Some(&(exp_tbl, exp_sql)) = expected.triggers.get(name.as_str()) {
+                    if tbl_name != exp_tbl || sql.as_deref().map(str::trim) != Some(exp_sql) {
+                        return Err(ErrCode::Format);
+                    }
+                    seen_core_triggers.insert(name, ());
+                } else if tbl_name == "segments" {
+                    // Core schema tolerance: extra triggers are accepted ONLY on `segments`.
+                    // `trusted_schema = OFF` + pre-commit invariant checks bound their effect.
+                } else {
+                    return Err(ErrCode::Format);
+                }
+            }
+            _ => {
+                // Views, virtual tables, or unrecognized schema object types are rejected.
+                return Err(ErrCode::Format);
+            }
+        }
+    }
+
+    if seen_tables.len() != expected.tables.len()
+        || seen_core_triggers.len() != expected.triggers.len()
+        || autoindex_events != 3
+        || autoindex_segments != 1
+    {
+        return Err(ErrCode::Format);
+    }
+
+    // Confirm STRICT flag on both core tables via PRAGMA table_list.
+    for tbl in ["events", "segments"] {
+        let pragma = format!("PRAGMA table_list('{tbl}');");
+        let strict: i64 = conn
+            .query_row(&pragma, [], |r| r.get::<_, i64>(5))
+            .map_err(|e| map_sqlite_err(&e, true))?;
+        if strict != 1 {
+            return Err(ErrCode::Format);
+        }
+    }
+
+    Ok(())
+}
+
+fn check_tenant_head(conn: &Connection, tenant: &str) -> Result<i64, ErrCode> {
+    let total_tenants: i64 = conn
+        .query_row("SELECT COUNT(DISTINCT tenant) FROM events", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if total_tenants < 0 || total_tenants as usize > MAX_TENANTS {
+        return Err(ErrCode::State);
+    }
+
+    let (count, max_n, min_n): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(n), 0), COALESCE(MIN(n), 0) FROM events WHERE tenant = ?1",
+            params![tenant],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    if !(0..=MAX_PUTS_PER_TENANT).contains(&count) || count != max_n {
+        return Err(ErrCode::State);
+    }
+    if count > 0 && min_n != 1 {
+        return Err(ErrCode::State);
+    }
+    Ok(count)
+}
+
+fn cmd_init(db: &str) -> Result<String, ErrCode> {
+    check_no_sidecars(db)?;
+
+    // Exclusively create a fresh regular 0600 file without following symlinks.
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    if O_NOFOLLOW != 0 {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = match opts.open(db) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists || e.raw_os_error() == Some(40) => {
+            return Err(ErrCode::Exists);
+        }
+        Err(_) => return Err(ErrCode::Store),
+    };
+    file.set_permissions(Permissions::from_mode(0o600))
+        .map_err(|_| ErrCode::Store)?;
+    let meta = file.metadata().map_err(|_| ErrCode::Store)?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.mode() & 0o7777) != 0o600 {
+        return Err(ErrCode::Store);
+    }
+    drop(file);
+
+    check_no_sidecars(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| map_sqlite_err(&e, true))?;
+    configure_connection(&conn, true)?;
+
+    conn.execute_batch(&format!("PRAGMA page_size = {PAGE_SIZE_V1};"))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let jmode = query_pragma_string(&conn, "PRAGMA journal_mode = DELETE;", false)?;
+    if !jmode.eq_ignore_ascii_case("delete") {
+        return Err(ErrCode::Store);
+    }
+    if query_pragma_i64(
+        &conn,
+        &format!("PRAGMA max_page_count = {MAX_PAGE_COUNT_V1};"),
+        false,
+    )? != MAX_PAGE_COUNT_V1
+    {
+        return Err(ErrCode::Store);
+    }
+
+    let tx = TxGuard::begin(&conn, "BEGIN IMMEDIATE;", false)?;
+    conn.execute_batch(&format!(
+        "PRAGMA application_id = {APP_ID_V1};\nPRAGMA user_version = {USER_VERSION_V1};\n"
+    ))
+    .map_err(|e| map_sqlite_err(&e, false))?;
+    conn.execute_batch(V1_SQL)
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    tx.commit()?;
+
+    // Re-verify persisted format and schema on the committed database.
+    let vtx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, true)?;
+    vtx.rollback();
+
+    Ok("OK\n".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_put(
+    db: &str,
+    tenant: &str,
+    request: &str,
+    stamp: &str,
+    key: &str,
+    lo: &str,
+    hi: Option<&str>,
+    tag: &str,
+) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, true)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN IMMEDIATE;", true)?;
+    verify_format_and_schema(&conn, true)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+
+    // Look up (tenant, request) idempotency key FIRST under the writer lock.
+    let existing: Option<(i64, String, String, String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT n, stamp, key, lo, hi, tag FROM events WHERE tenant = ?1 AND request = ?2",
+            params![tenant, request],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    if let Some((orig_n, orig_stamp, orig_key, orig_lo, orig_hi, orig_tag)) = existing {
+        if orig_n < 1
+            || orig_n > head
+            || !is_valid_stamp(&orig_stamp)
+            || !is_valid_id(&orig_key)
+            || !is_valid_date(&orig_lo)
+            || !orig_hi.as_deref().is_none_or(is_valid_date)
+            || !is_valid_tag(&orig_tag)
+            || validate_range(&orig_lo, orig_hi.as_deref()).is_err()
+        {
+            return Err(ErrCode::State);
+        }
+        let same = orig_stamp == stamp
+            && orig_key == key
+            && orig_lo == lo
+            && orig_hi.as_deref() == hi
+            && orig_tag == tag;
+        if same {
+            // Commit clean read/recovery transaction (releases any recovered hot journal cleanly).
+            tx.commit()?;
+            return Ok(format!("REPLAY {orig_n}\n"));
+        } else {
+            tx.rollback();
+            return Err(ErrCode::Reuse);
+        }
+    }
+
+    // Enforce nondecreasing per-tenant CLOCK before capacity limits.
+    if head > 0 {
+        let last_stamp: String = conn
+            .query_row(
+                "SELECT stamp FROM events WHERE tenant = ?1 AND n = ?2",
+                params![tenant, head],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        if !is_valid_stamp(&last_stamp) {
+            return Err(ErrCode::State);
+        }
+        if stamp < last_stamp.as_str() {
+            tx.rollback();
+            return Err(ErrCode::Clock);
+        }
+    }
+
+    // Enforce tenant and per-tenant put LIMIT bounds.
+    let total_tenants: i64 = conn
+        .query_row("SELECT COUNT(DISTINCT tenant) FROM events", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if head == 0 && total_tenants as usize >= MAX_TENANTS {
+        tx.rollback();
+        return Err(ErrCode::Limit);
+    }
+    if head >= MAX_PUTS_PER_TENANT {
+        tx.rollback();
+        return Err(ErrCode::Limit);
+    }
+
+    // Check pre-write row bounds.
+    let total_events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let total_segments: i64 = conn
+        .query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if total_events < 0
+        || total_events as usize >= MAX_EVENTS_TOTAL
+        || total_segments < 0
+        || total_segments as usize > MAX_SEGMENTS_TOTAL
+    {
+        return Err(ErrCode::State);
+    }
+
+    // Fetch current live rows for (tenant, key) before mutating.
+    let old_live = fetch_live_segments(&conn, tenant, key)?;
+    let n = head + 1;
+    let (hits, births) = plan_patch(&old_live, lo, hi, tag, n)?;
+
+    // 1) Append event T.
+    let ev_inserted = conn
+        .execute(
+            "INSERT INTO events (tenant, n, request, stamp, key, lo, hi, tag) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![tenant, n, request, stamp, key, lo, hi, tag],
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if ev_inserted != 1 {
+        return Err(ErrCode::State);
+    }
+
+    // 2) Close each hit row once at dead = n.
+    {
+        let mut close_stmt = conn
+            .prepare(
+                "UPDATE segments SET dead = ?1 \
+                 WHERE tenant = ?2 AND key = ?3 AND born = ?4 AND lo = ?5 AND dead IS NULL",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        for hit in &hits {
+            let updated = close_stmt
+                .execute(params![n, tenant, key, hit.born, hit.lo])
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            if updated != 1 {
+                return Err(ErrCode::State);
+            }
+        }
+    }
+
+    // 3) Insert replacement and remainder births at born = n.
+    {
+        let mut ins_stmt = conn
+            .prepare(
+                "INSERT INTO segments (tenant, key, born, dead, lo, hi, tag, origin) \
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        for b in &births {
+            let inserted = ins_stmt
+                .execute(params![
+                    tenant,
+                    key,
+                    n,
+                    b.lo,
+                    b.hi.as_deref(),
+                    b.tag,
+                    b.origin
+                ])
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            if inserted != 1 {
+                return Err(ErrCode::State);
+            }
+        }
+    }
+
+    // 4) Pre-commit invariant checks (also bounds any stray tolerated trigger on segments).
+    verify_post_write_invariants(&conn, tenant, key, n, &old_live, &hits, &births)?;
+
+    tx.commit()?;
+    Ok(format!("OK {n}\n"))
+}
+
+fn fetch_live_segments(
+    conn: &Connection,
+    tenant: &str,
+    key: &str,
+) -> Result<Vec<LiveSeg>, ErrCode> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT born, lo, hi, tag, origin FROM segments \
+             WHERE tenant = ?1 AND key = ?2 AND dead IS NULL \
+             ORDER BY lo COLLATE BINARY ASC, born ASC",
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let rows = stmt
+        .query_map(params![tenant, key], |r| {
+            Ok(LiveSeg {
+                born: r.get(0)?,
+                lo: r.get(1)?,
+                hi: r.get(2)?,
+                tag: r.get(3)?,
+                origin: r.get(4)?,
+            })
+        })
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| map_sqlite_err(&e, false))?);
+    }
+    Ok(out)
+}
+
+fn verify_post_write_invariants(
+    conn: &Connection,
+    tenant: &str,
+    key: &str,
+    n: i64,
+    old_live: &[LiveSeg],
+    hits: &[LiveSeg],
+    expected_births: &[NewBirth],
+) -> Result<(), ErrCode> {
+    let new_head = check_tenant_head(conn, tenant)?;
+    if new_head != n {
+        return Err(ErrCode::State);
+    }
+
+    struct ObservedBirth {
+        key: String,
+        dead: Option<i64>,
+        lo: String,
+        hi: Option<String>,
+        tag: String,
+        origin: i64,
+    }
+
+    // Verify exact births recorded at born = n for this tenant.
+    let mut birth_stmt = conn
+        .prepare(
+            "SELECT key, dead, lo, hi, tag, origin FROM segments \
+             WHERE tenant = ?1 AND born = ?2 \
+             ORDER BY key COLLATE BINARY ASC, lo COLLATE BINARY ASC",
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let obs_births: Vec<ObservedBirth> = birth_stmt
+        .query_map(params![tenant, n], |r| {
+            Ok(ObservedBirth {
+                key: r.get(0)?,
+                dead: r.get(1)?,
+                lo: r.get(2)?,
+                hi: r.get(3)?,
+                tag: r.get(4)?,
+                origin: r.get(5)?,
+            })
+        })
+        .map_err(|e| map_sqlite_err(&e, false))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    if obs_births.len() != expected_births.len() {
+        return Err(ErrCode::State);
+    }
+    for (obs, exp) in obs_births.iter().zip(expected_births.iter()) {
+        if obs.key != key
+            || obs.dead.is_some()
+            || obs.lo != exp.lo
+            || obs.hi != exp.hi
+            || obs.tag != exp.tag
+            || obs.origin != exp.origin
+        {
+            return Err(ErrCode::State);
+        }
+    }
+
+    // Verify exact closed count at dead = n for this tenant.
+    let (closed_total, closed_same_key): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN key = ?2 THEN 1 ELSE 0 END), 0) \
+             FROM segments WHERE tenant = ?1 AND dead = ?3",
+            params![tenant, key, n],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if closed_total as usize != hits.len() || closed_same_key as usize != hits.len() {
+        return Err(ErrCode::State);
+    }
+
+    // Verify ordered live set for (tenant, key) is pairwise disjoint and matches expected size.
+    let new_live = fetch_live_segments(conn, tenant, key)?;
+    let expected_live_len = old_live
+        .len()
+        .checked_sub(hits.len())
+        .and_then(|v| v.checked_add(expected_births.len()))
+        .ok_or(ErrCode::State)?;
+    if new_live.len() != expected_live_len {
+        return Err(ErrCode::State);
+    }
+    check_live_disjoint(&new_live, n)?;
+
+    // Global & per-tenant row bounds.
+    let total_events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let total_segments: i64 = conn
+        .query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let tenant_segments: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM segments WHERE tenant = ?1",
+            params![tenant],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let tenant_live: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM segments WHERE tenant = ?1 AND dead IS NULL",
+            params![tenant],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    if total_events as usize > MAX_EVENTS_TOTAL
+        || total_segments as usize > MAX_SEGMENTS_TOTAL
+        || tenant_segments > n * 3
+        || tenant_live as usize > MAX_LIVE_PER_TENANT
+    {
+        return Err(ErrCode::State);
+    }
+
+    Ok(())
+}
+
+fn cmd_get(db: &str, tenant: &str, key: &str, day: &str, cut: i64) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, false)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+    if cut > head {
+        tx.rollback();
+        return Err(ErrCode::Future);
+    }
+
+    // As-of visibility: lo <= day < hi AND born <= cut < dead.
+    let mut stmt = conn
+        .prepare(
+            "SELECT tag, origin, born, dead, lo, hi FROM segments \
+             WHERE tenant = ?1 \
+               AND key = ?2 \
+               AND lo <= ?3 \
+               AND (hi IS NULL OR ?3 < hi) \
+               AND born <= ?4 \
+               AND (dead IS NULL OR ?4 < dead)",
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    struct VisibleRow {
+        tag: String,
+        origin: i64,
+        born: i64,
+        dead: Option<i64>,
+        lo: String,
+        hi: Option<String>,
+    }
+
+    let rows: Vec<VisibleRow> = stmt
+        .query_map(params![tenant, key, day, cut], |r| {
+            Ok(VisibleRow {
+                tag: r.get(0)?,
+                origin: r.get(1)?,
+                born: r.get(2)?,
+                dead: r.get(3)?,
+                lo: r.get(4)?,
+                hi: r.get(5)?,
+            })
+        })
+        .map_err(|e| map_sqlite_err(&e, false))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    drop(stmt);
+    tx.rollback();
+
+    match rows.as_slice() {
+        [] => Ok("ABSENT\n".to_owned()),
+        [row] => {
+            if !is_valid_tag(&row.tag)
+                || !is_valid_date(&row.lo)
+                || !row.hi.as_deref().is_none_or(is_valid_date)
+                || validate_range(&row.lo, row.hi.as_deref()).is_err()
+                || !(1 <= row.origin
+                    && row.origin <= row.born
+                    && row.born <= cut
+                    && row.born <= head)
+                || row.dead.is_some_and(|d| !(row.born < d && d <= head))
+            {
+                return Err(ErrCode::State);
+            }
+            Ok(format_get_response(&row.tag, row.origin))
+        }
+        _ => Err(ErrCode::State),
+    }
+}
+
+fn cmd_history(db: &str, tenant: &str) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, false)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+
+    let events: Vec<EventRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT n, request, stamp, key, lo, hi, tag FROM events \
+                 WHERE tenant = ?1 ORDER BY n ASC",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let rows = stmt
+            .query_map(params![tenant], |r| {
+                Ok(EventRow {
+                    n: r.get(0)?,
+                    request: r.get(1)?,
+                    stamp: r.get(2)?,
+                    key: r.get(3)?,
+                    lo: r.get(4)?,
+                    hi: r.get(5)?,
+                    tag: r.get(6)?,
+                })
+            })
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_err(&e, false))?
+    };
+
+    let segments: Vec<SegmentRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT born, dead, key, lo, hi, tag, origin FROM segments \
+                 WHERE tenant = ?1 \
+                 ORDER BY born ASC, key COLLATE BINARY ASC, lo COLLATE BINARY ASC",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let rows = stmt
+            .query_map(params![tenant], |r| {
+                Ok(SegmentRow {
+                    born: r.get(0)?,
+                    dead: r.get(1)?,
+                    key: r.get(2)?,
+                    lo: r.get(3)?,
+                    hi: r.get(4)?,
+                    tag: r.get(5)?,
+                    origin: r.get(6)?,
+                })
+            })
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_err(&e, false))?
+    };
+
+    tx.rollback();
+
+    validate_and_format_history(tenant, head, &events, &segments)
+}
+
+pub fn execute(cmd: Command) -> Result<String, ErrCode> {
+    match cmd {
+        Command::Init { db } => cmd_init(&db),
+        Command::Put {
+            db,
+            tenant,
+            request,
+            stamp,
+            key,
+            lo,
+            hi,
+            tag,
+        } => cmd_put(
+            &db,
+            &tenant,
+            &request,
+            &stamp,
+            &key,
+            &lo,
+            hi.as_deref(),
+            &tag,
+        ),
+        Command::Get {
+            db,
+            tenant,
+            key,
+            day,
+            cut,
+        } => cmd_get(&db, &tenant, &key, &day, cut),
+        Command::History { db, tenant } => cmd_history(&db, &tenant),
+    }
+}

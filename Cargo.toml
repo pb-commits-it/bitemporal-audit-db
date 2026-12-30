@@ -1,0 +1,12 @@
+[package]
+name = "bitemporal-audit-db"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "bt-audit"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.44.0", default-features = false }
