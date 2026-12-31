@@ -9,8 +9,11 @@
 //!   finite `hi <= 9999-12-31` is exclusive, so only infinite end (`inf`)
 //!   covers `9999-12-31`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
+
+use crate::hash::is_valid_hex64;
 
 pub const MAX_ARG_LEN: usize = 64;
 pub const MAX_TENANTS: usize = 8;
@@ -20,6 +23,7 @@ pub const MAX_SEGMENTS_TOTAL: usize = 1536;
 pub const MAX_LIVE_PER_TENANT: usize = 128;
 pub const MAX_HISTORY_LINES: usize = 257;
 pub const MAX_HISTORY_LINE_BYTES: usize = 96;
+pub const MAX_JOURNAL_LINE_BYTES: usize = 200;
 pub const MAX_FK_VIOLATIONS: usize = 256;
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
@@ -33,6 +37,7 @@ pub enum ErrCode {
     Tag,
     Cut,
     Range,
+    Hash,
     // Exit 3: file / format / semantic refusals
     Exists,
     Missing,
@@ -44,6 +49,7 @@ pub enum ErrCode {
     RefInt,
     // Exit 4: invariant / contention / storage errors
     State,
+    Tamper,
     Busy,
     Store,
 }
@@ -58,6 +64,7 @@ impl ErrCode {
             ErrCode::Tag => "TAG",
             ErrCode::Cut => "CUT",
             ErrCode::Range => "RANGE",
+            ErrCode::Hash => "HASH",
             ErrCode::Exists => "EXISTS",
             ErrCode::Missing => "MISSING",
             ErrCode::Format => "FORMAT",
@@ -67,6 +74,7 @@ impl ErrCode {
             ErrCode::Limit => "LIMIT",
             ErrCode::RefInt => "REFINT",
             ErrCode::State => "STATE",
+            ErrCode::Tamper => "TAMPER",
             ErrCode::Busy => "BUSY",
             ErrCode::Store => "STORE",
         }
@@ -80,7 +88,8 @@ impl ErrCode {
             | ErrCode::Date
             | ErrCode::Tag
             | ErrCode::Cut
-            | ErrCode::Range => 2,
+            | ErrCode::Range
+            | ErrCode::Hash => 2,
             ErrCode::Exists
             | ErrCode::Missing
             | ErrCode::Format
@@ -89,9 +98,15 @@ impl ErrCode {
             | ErrCode::Clock
             | ErrCode::Limit
             | ErrCode::RefInt => 3,
-            ErrCode::State | ErrCode::Busy | ErrCode::Store => 4,
+            ErrCode::State | ErrCode::Tamper | ErrCode::Busy | ErrCode::Store => 4,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalMode {
+    All,
+    Backdates,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +158,17 @@ pub enum Command {
         hi: Option<String>,
         tag: String,
         parent_key: String,
+    },
+    Journal {
+        db: String,
+        tenant: String,
+        mode: JournalMode,
+    },
+    VerifyChain {
+        db: String,
+        tenant: String,
+        cut: Option<i64>,
+        expected_hash: String,
     },
 }
 
@@ -616,6 +642,61 @@ pub fn parse_args(raw_args: &[OsString]) -> Result<Command, ErrCode> {
                 parent_key: parent_key.to_owned(),
             })
         }
+        "journal" => {
+            if args.len() != 4 {
+                return Err(ErrCode::Usage);
+            }
+            let tenant = args[2];
+            if !is_valid_id(tenant) {
+                return Err(ErrCode::Id);
+            }
+            let mode = match args[3] {
+                "all" => JournalMode::All,
+                "backdates" => JournalMode::Backdates,
+                _ => return Err(ErrCode::Usage),
+            };
+            Ok(Command::Journal {
+                db: db.to_owned(),
+                tenant: tenant.to_owned(),
+                mode,
+            })
+        }
+        "verify-chain" => match args.len() {
+            4 => {
+                let tenant = args[2];
+                if !is_valid_id(tenant) {
+                    return Err(ErrCode::Id);
+                }
+                let expected_hash = args[3];
+                if !is_valid_hex64(expected_hash) {
+                    return Err(ErrCode::Hash);
+                }
+                Ok(Command::VerifyChain {
+                    db: db.to_owned(),
+                    tenant: tenant.to_owned(),
+                    cut: None,
+                    expected_hash: expected_hash.to_owned(),
+                })
+            }
+            5 => {
+                let tenant = args[2];
+                if !is_valid_id(tenant) {
+                    return Err(ErrCode::Id);
+                }
+                let cut = parse_cut(args[3])?;
+                let expected_hash = args[4];
+                if !is_valid_hex64(expected_hash) {
+                    return Err(ErrCode::Hash);
+                }
+                Ok(Command::VerifyChain {
+                    db: db.to_owned(),
+                    tenant: tenant.to_owned(),
+                    cut: Some(cut),
+                    expected_hash: expected_hash.to_owned(),
+                })
+            }
+            _ => Err(ErrCode::Usage),
+        },
         _ => Err(ErrCode::Usage),
     }
 }
@@ -781,13 +862,12 @@ pub fn format_get_response(tag: &str, origin: i64) -> String {
     }
 }
 
-/// Validate all history invariants and build the bounded ASCII response buffer.
-pub fn validate_and_format_history(
-    tenant: &str,
+/// Validate all structural invariants for a single tenant's history.
+pub fn validate_tenant_invariants(
     head: i64,
     events: &[EventRow],
     segments: &[SegmentRow],
-) -> Result<String, ErrCode> {
+) -> Result<(), ErrCode> {
     if !(0..=MAX_PUTS_PER_TENANT).contains(&head) || events.len() != head as usize {
         return Err(ErrCode::State);
     }
@@ -795,11 +875,13 @@ pub fn validate_and_format_history(
         return Err(ErrCode::State);
     }
 
+    let mut seen_requests: BTreeSet<&str> = BTreeSet::new();
     let mut prev_stamp: Option<&str> = None;
     for (idx, ev) in events.iter().enumerate() {
         let expected_n = (idx as i64) + 1;
         if ev.n != expected_n
             || !is_valid_id(&ev.request)
+            || !seen_requests.insert(&ev.request)
             || !is_valid_stamp(&ev.stamp)
             || !is_valid_id(&ev.key)
             || !is_valid_date(&ev.lo)
@@ -819,6 +901,7 @@ pub fn validate_and_format_history(
 
     let mut births_per_n = vec![0usize; events.len()];
     let mut live_count = 0usize;
+    let mut prev_order: Option<(i64, &str, &str)> = None;
     for seg in segments {
         if seg.origin < 1 || seg.origin > seg.born || seg.born > head {
             return Err(ErrCode::State);
@@ -838,6 +921,14 @@ pub fn validate_and_format_history(
         {
             return Err(ErrCode::State);
         }
+        let cur_order = (seg.born, seg.key.as_str(), seg.lo.as_str());
+        if let Some(po) = prev_order {
+            if po >= cur_order {
+                return Err(ErrCode::State);
+            }
+        }
+        prev_order = Some(cur_order);
+
         let orig_idx = checked_event_index(seg.origin, events.len())?;
         let born_idx = checked_event_index(seg.born, events.len())?;
         let orig_ev = &events[orig_idx];
@@ -879,6 +970,203 @@ pub fn validate_and_format_history(
             }
         }
     }
+
+    Ok(())
+}
+
+/// Replay `events` from empty through `plan_patch` and verify exact equality of
+/// all persisted `segments`, `event_fks`, `temporal_fks`, and preventive FK
+/// containment at every cut `created_at..=head`.
+///
+/// Note: A tenant in a v2 database may legitimately have zero FK rows (another
+/// tenant may have upgraded the database); database-wide non-empty FK checks
+/// are enforced at database/snapshot scope, never per tenant.
+pub fn verify_replay_derivation(
+    head: i64,
+    events: &[EventRow],
+    segments: &[SegmentRow],
+    event_fks: &[EventFkRow],
+    temporal_fks: &[TemporalFkRow],
+    is_v2: bool,
+) -> Result<(), ErrCode> {
+    validate_tenant_invariants(head, events, segments)?;
+
+    if !is_v2 && (!event_fks.is_empty() || !temporal_fks.is_empty()) {
+        return Err(ErrCode::State);
+    }
+
+    let mut efk_by_n: BTreeMap<i64, &str> = BTreeMap::new();
+    let mut prev_efk_n: Option<i64> = None;
+    for efk in event_fks {
+        let idx = checked_event_index(efk.n, events.len())?;
+        validate_event_fk_row(efk, &events[idx].key, head)?;
+        if prev_efk_n.is_some_and(|pn| pn >= efk.n) {
+            return Err(ErrCode::State);
+        }
+        prev_efk_n = Some(efk.n);
+        if efk_by_n.insert(efk.n, efk.parent_key.as_str()).is_some() {
+            return Err(ErrCode::State);
+        }
+    }
+
+    let mut prev_tfk: Option<(&str, &str)> = None;
+    for tfk in temporal_fks {
+        validate_temporal_fk_row(tfk, head)?;
+        let idx = checked_event_index(tfk.created_at, events.len())?;
+        if events[idx].key != tfk.child_key {
+            return Err(ErrCode::State);
+        }
+        let cur = (tfk.child_key.as_str(), tfk.parent_key.as_str());
+        if let Some(prev) = prev_tfk {
+            if prev >= cur {
+                return Err(ErrCode::State);
+            }
+        }
+        prev_tfk = Some(cur);
+    }
+
+    let mut live_by_key: BTreeMap<String, Vec<LiveSeg>> = BTreeMap::new();
+    let mut derived_segments: Vec<SegmentRow> = Vec::with_capacity(segments.len());
+    let mut active_fks: BTreeMap<(String, String), i64> = BTreeMap::new();
+
+    for ev in events {
+        let (hits, births) = {
+            let live = live_by_key.entry(ev.key.clone()).or_default();
+            let (hits, births) = plan_patch(live, &ev.lo, ev.hi.as_deref(), &ev.tag, ev.n)?;
+            live.retain(|s| !hits.iter().any(|h| h.born == s.born && h.lo == s.lo));
+            for b in &births {
+                live.push(LiveSeg {
+                    born: ev.n,
+                    lo: b.lo.clone(),
+                    hi: b.hi.clone(),
+                    tag: b.tag.clone(),
+                    origin: b.origin,
+                });
+            }
+            live.sort_by(|a, b| {
+                a.lo.as_bytes()
+                    .cmp(b.lo.as_bytes())
+                    .then_with(|| a.born.cmp(&b.born))
+            });
+            check_live_disjoint(live, ev.n)?;
+            (hits, births)
+        };
+
+        for hit in &hits {
+            let mut matched = 0usize;
+            for seg in &mut derived_segments {
+                if seg.key == ev.key
+                    && seg.born == hit.born
+                    && seg.lo == hit.lo
+                    && seg.dead.is_none()
+                {
+                    seg.dead = Some(ev.n);
+                    matched += 1;
+                }
+            }
+            if matched != 1 {
+                return Err(ErrCode::State);
+            }
+        }
+
+        for b in &births {
+            derived_segments.push(SegmentRow {
+                born: ev.n,
+                dead: None,
+                key: ev.key.clone(),
+                lo: b.lo.clone(),
+                hi: b.hi.clone(),
+                tag: b.tag.clone(),
+                origin: b.origin,
+            });
+        }
+
+        let live_total: usize = live_by_key.values().map(Vec::len).sum();
+        if live_total > MAX_LIVE_PER_TENANT {
+            return Err(ErrCode::State);
+        }
+
+        if is_v2 {
+            if let Some(&pk) = efk_by_n.get(&ev.n) {
+                active_fks
+                    .entry((ev.key.clone(), pk.to_owned()))
+                    .or_insert(ev.n);
+            }
+            for (child_k, parent_k) in active_fks.keys() {
+                if child_k == &ev.key || parent_k == &ev.key {
+                    let child_vis: Vec<VisibleSeg> = live_by_key
+                        .get(child_k)
+                        .map(|v| {
+                            v.iter()
+                                .map(|s| VisibleSeg {
+                                    born: s.born,
+                                    dead: None,
+                                    lo: s.lo.clone(),
+                                    hi: s.hi.clone(),
+                                    tag: s.tag.clone(),
+                                    origin: s.origin,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let parent_vis: Vec<VisibleSeg> = live_by_key
+                        .get(parent_k)
+                        .map(|v| {
+                            v.iter()
+                                .map(|s| VisibleSeg {
+                                    born: s.born,
+                                    dead: None,
+                                    lo: s.lo.clone(),
+                                    hi: s.hi.clone(),
+                                    tag: s.tag.clone(),
+                                    origin: s.origin,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let child_spans = coalesce_segments(&child_vis, ev.n, ev.n)?;
+                    let parent_spans = coalesce_segments(&parent_vis, ev.n, ev.n)?;
+                    if !check_temporal_fk(&child_spans, &parent_spans).is_empty() {
+                        return Err(ErrCode::State);
+                    }
+                }
+            }
+        }
+    }
+
+    derived_segments.sort_by(|a, b| {
+        a.born
+            .cmp(&b.born)
+            .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
+            .then_with(|| a.lo.as_bytes().cmp(b.lo.as_bytes()))
+    });
+    if derived_segments != segments {
+        return Err(ErrCode::State);
+    }
+
+    let derived_tfks: Vec<TemporalFkRow> = active_fks
+        .into_iter()
+        .map(|((child_key, parent_key), created_at)| TemporalFkRow {
+            child_key,
+            parent_key,
+            created_at,
+        })
+        .collect();
+    if derived_tfks != temporal_fks {
+        return Err(ErrCode::State);
+    }
+
+    Ok(())
+}
+
+/// Validate all history invariants and build the bounded ASCII response buffer.
+pub fn validate_and_format_history(
+    tenant: &str,
+    head: i64,
+    events: &[EventRow],
+    segments: &[SegmentRow],
+) -> Result<String, ErrCode> {
+    validate_tenant_invariants(head, events, segments)?;
 
     // Buffer and bound-check every output line before returning.
     let mut out = String::new();
@@ -1352,5 +1640,97 @@ mod tests {
             ])),
             Err(ErrCode::Usage)
         );
+    }
+
+    #[test]
+    fn replay_derivation_rejects_omitted_births_and_accepts_fk_free_v2_tenant() {
+        let events = vec![
+            EventRow {
+                n: 1,
+                request: "r1".to_owned(),
+                stamp: "2026-03-10T09:00:00Z".to_owned(),
+                key: "x".to_owned(),
+                lo: "2026-03-10".to_owned(),
+                hi: Some("2026-04-01".to_owned()),
+                tag: "BLUE".to_owned(),
+            },
+            EventRow {
+                n: 2,
+                request: "r2".to_owned(),
+                stamp: "2026-03-12T09:00:00Z".to_owned(),
+                key: "x".to_owned(),
+                lo: "2026-03-14".to_owned(),
+                hi: Some("2026-03-18".to_owned()),
+                tag: "RED".to_owned(),
+            },
+        ];
+        // Omitted-birth counterexample: only left remainder of BLUE survives; RED and right remainder omitted.
+        let omitted_segs = vec![
+            SegmentRow {
+                born: 1,
+                dead: Some(2),
+                key: "x".to_owned(),
+                lo: "2026-03-10".to_owned(),
+                hi: Some("2026-04-01".to_owned()),
+                tag: "BLUE".to_owned(),
+                origin: 1,
+            },
+            SegmentRow {
+                born: 2,
+                dead: None,
+                key: "x".to_owned(),
+                lo: "2026-03-10".to_owned(),
+                hi: Some("2026-03-14".to_owned()),
+                tag: "BLUE".to_owned(),
+                origin: 1,
+            },
+        ];
+        assert!(validate_tenant_invariants(2, &events, &omitted_segs).is_ok());
+        assert_eq!(
+            verify_replay_derivation(2, &events, &omitted_segs, &[], &[], false),
+            Err(ErrCode::State)
+        );
+
+        let full_segs = vec![
+            SegmentRow {
+                born: 1,
+                dead: Some(2),
+                key: "x".to_owned(),
+                lo: "2026-03-10".to_owned(),
+                hi: Some("2026-04-01".to_owned()),
+                tag: "BLUE".to_owned(),
+                origin: 1,
+            },
+            SegmentRow {
+                born: 2,
+                dead: None,
+                key: "x".to_owned(),
+                lo: "2026-03-10".to_owned(),
+                hi: Some("2026-03-14".to_owned()),
+                tag: "BLUE".to_owned(),
+                origin: 1,
+            },
+            SegmentRow {
+                born: 2,
+                dead: None,
+                key: "x".to_owned(),
+                lo: "2026-03-14".to_owned(),
+                hi: Some("2026-03-18".to_owned()),
+                tag: "RED".to_owned(),
+                origin: 2,
+            },
+            SegmentRow {
+                born: 2,
+                dead: None,
+                key: "x".to_owned(),
+                lo: "2026-03-18".to_owned(),
+                hi: Some("2026-04-01".to_owned()),
+                tag: "BLUE".to_owned(),
+                origin: 1,
+            },
+        ];
+        assert!(verify_replay_derivation(2, &events, &full_segs, &[], &[], false).is_ok());
+        // Valid v2 tenant with zero FKs must also pass per-tenant replay derivation.
+        assert!(verify_replay_derivation(2, &events, &full_segs, &[], &[], true).is_ok());
     }
 }

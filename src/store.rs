@@ -39,10 +39,11 @@ use crate::domain::{
     check_live_disjoint, check_temporal_fk, coalesce_segments, format_coalesce, format_fk_check,
     format_get_response, is_valid_date, is_valid_id, is_valid_stamp, is_valid_tag, plan_patch,
     validate_and_format_history, validate_event_fk_row, validate_range, validate_temporal_fk_row,
-    Command, ErrCode, EventFkRow, EventRow, LiveSeg, NewBirth, SegmentRow, TemporalFkRow,
-    VisibleSeg, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT, MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL,
-    MAX_TENANTS,
+    verify_replay_derivation, Command, ErrCode, EventFkRow, EventRow, JournalMode, LiveSeg,
+    NewBirth, SegmentRow, TemporalFkRow, VisibleSeg, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT,
+    MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL, MAX_TENANTS,
 };
+use crate::hash::{build_journal, ct_eq_hex64, format_journal};
 
 const APP_ID_V1: i64 = 0x4254_4131;
 const USER_VERSION_V1: i64 = 1;
@@ -1029,23 +1030,20 @@ fn cmd_get(db: &str, tenant: &str, key: &str, day: &str, cut: i64) -> Result<Str
     }
 }
 
-fn cmd_history(db: &str, tenant: &str) -> Result<String, ErrCode> {
-    check_existing_regular_single_link(db)?;
+struct TenantHistoryData {
+    head: i64,
+    events: Vec<EventRow>,
+    segments: Vec<SegmentRow>,
+    event_fks: Vec<EventFkRow>,
+    temporal_fks: Vec<TemporalFkRow>,
+}
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
-        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
-            ErrCode::Format
-        } else {
-            map_sqlite_err(&e, true)
-        }
-    })?;
-    configure_connection(&conn, false)?;
-
-    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
-    verify_format_and_schema(&conn, false)?;
-
-    let head = check_tenant_head(&conn, tenant)?;
+fn fetch_tenant_history(
+    conn: &Connection,
+    tenant: &str,
+    user_version: i64,
+) -> Result<TenantHistoryData, ErrCode> {
+    let head = check_tenant_head(conn, tenant)?;
 
     let events: Vec<EventRow> = {
         let mut stmt = conn
@@ -1096,9 +1094,155 @@ fn cmd_history(db: &str, tenant: &str) -> Result<String, ErrCode> {
             .map_err(|e| map_sqlite_err(&e, false))?
     };
 
+    let (event_fks, temporal_fks) = if user_version == USER_VERSION_V2 {
+        let efks: Vec<EventFkRow> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT n, parent_key FROM event_fks \
+                     WHERE tenant = ?1 ORDER BY n ASC",
+                )
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            let rows = stmt
+                .query_map(params![tenant], |r| {
+                    Ok(EventFkRow {
+                        n: r.get(0)?,
+                        parent_key: r.get(1)?,
+                    })
+                })
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_err(&e, false))?
+        };
+        let tfks: Vec<TemporalFkRow> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT child_key, parent_key, created_at FROM temporal_fks \
+                     WHERE tenant = ?1 \
+                     ORDER BY child_key COLLATE BINARY ASC, parent_key COLLATE BINARY ASC",
+                )
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            let rows = stmt
+                .query_map(params![tenant], |r| {
+                    Ok(TemporalFkRow {
+                        child_key: r.get(0)?,
+                        parent_key: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                })
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_err(&e, false))?
+        };
+        (efks, tfks)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(TenantHistoryData {
+        head,
+        events,
+        segments,
+        event_fks,
+        temporal_fks,
+    })
+}
+
+fn cmd_history(db: &str, tenant: &str) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    let user_version = verify_format_and_schema(&conn, false)?;
+    let hist = fetch_tenant_history(&conn, tenant, user_version)?;
     tx.rollback();
 
-    validate_and_format_history(tenant, head, &events, &segments)
+    validate_and_format_history(tenant, hist.head, &hist.events, &hist.segments)
+}
+
+fn cmd_journal(db: &str, tenant: &str, mode: JournalMode) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    let user_version = verify_format_and_schema(&conn, false)?;
+    let hist = fetch_tenant_history(&conn, tenant, user_version)?;
+    tx.rollback();
+
+    verify_replay_derivation(
+        hist.head,
+        &hist.events,
+        &hist.segments,
+        &hist.event_fks,
+        &hist.temporal_fks,
+        user_version == USER_VERSION_V2,
+    )?;
+    let summary = build_journal(tenant, &hist.events, &hist.segments, &hist.event_fks)?;
+    format_journal(&summary, mode)
+}
+
+fn cmd_verify_chain(
+    db: &str,
+    tenant: &str,
+    cut: Option<i64>,
+    expected_hash: &str,
+) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    let user_version = verify_format_and_schema(&conn, false)?;
+    let head = check_tenant_head(&conn, tenant)?;
+    let target_cut = cut.unwrap_or(head);
+    if target_cut > head {
+        tx.rollback();
+        return Err(ErrCode::Future);
+    }
+
+    let hist = fetch_tenant_history(&conn, tenant, user_version)?;
+    tx.rollback();
+
+    verify_replay_derivation(
+        hist.head,
+        &hist.events,
+        &hist.segments,
+        &hist.event_fks,
+        &hist.temporal_fks,
+        user_version == USER_VERSION_V2,
+    )?;
+    let summary = build_journal(tenant, &hist.events, &hist.segments, &hist.event_fks)?;
+    let actual_hash = summary.hash_at_cut(target_cut)?;
+    if ct_eq_hex64(actual_hash, expected_hash) {
+        Ok(format!("OK {target_cut} {actual_hash}\n"))
+    } else {
+        Err(ErrCode::Tamper)
+    }
 }
 
 fn fetch_visible_segments(
@@ -1266,5 +1410,12 @@ pub fn execute(cmd: Command) -> Result<String, ErrCode> {
             parent_key,
             cut,
         } => cmd_fk_check(&db, &tenant, &child_key, &parent_key, cut),
+        Command::Journal { db, tenant, mode } => cmd_journal(&db, &tenant, mode),
+        Command::VerifyChain {
+            db,
+            tenant,
+            cut,
+            expected_hash,
+        } => cmd_verify_chain(&db, &tenant, cut, &expected_hash),
     }
 }

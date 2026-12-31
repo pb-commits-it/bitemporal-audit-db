@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod domain;
+mod hash;
 mod store;
 
 use std::env;

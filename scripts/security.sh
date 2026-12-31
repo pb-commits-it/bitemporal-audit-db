@@ -188,6 +188,8 @@ allow_pat = re.compile(rb"gitleaks" rb":" rb"allow", re.IGNORECASE)
 for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
     if dirpath == repo and ".git" in dirnames:
         dirnames.remove(".git")
+    if dirpath == repo and ".git" in filenames:
+        filenames.remove(".git")
     for name in list(dirnames) + list(filenames):
         if name.lower() in forbidden_names:
             rel = os.path.relpath(os.path.join(dirpath, name), repo)
@@ -402,6 +404,8 @@ wt_bytes = 0
 for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
     if dirpath == src_root and ".git" in dirnames:
         dirnames.remove(".git")
+    if dirpath == src_root and ".git" in filenames:
+        filenames.remove(".git")
     rel_dir = os.path.relpath(dirpath, src_root)
     target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
     os.makedirs(target_dir, exist_ok=True)
@@ -562,6 +566,8 @@ found_rs = []
 for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
     if dirpath == repo and ".git" in dirnames:
         dirnames.remove(".git")
+    if dirpath == repo and ".git" in filenames:
+        filenames.remove(".git")
     for name in list(dirnames) + list(filenames):
         if name == "build.rs":
             rel = os.path.relpath(os.path.join(dirpath, name), repo)
@@ -572,7 +578,7 @@ for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
             rel = os.path.relpath(os.path.join(dirpath, fn), repo).replace(os.sep, "/")
             found_rs.append(rel)
 
-expected_rs = ["src/domain.rs", "src/main.rs", "src/store.rs"]
+expected_rs = ["src/domain.rs", "src/hash.rs", "src/main.rs", "src/store.rs"]
 if sorted(found_rs) != expected_rs:
     sys.stderr.write(f"expected exact Rust files {expected_rs!r}, found {sorted(found_rs)!r}\n")
     sys.exit(1)
@@ -647,6 +653,8 @@ root = sys.argv[1]
 for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
     if dirpath == root and ".git" in dirnames:
         dirnames.remove(".git")
+    if dirpath == root and ".git" in filenames:
+        filenames.remove(".git")
     for d in dirnames:
         if d == "__pycache__":
             sys.stderr.write(f"found __pycache__ in repo: {os.path.join(dirpath, d)}\n")
