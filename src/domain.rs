@@ -226,6 +226,18 @@ pub enum Command {
         cut: i64,
         format: QueryFormat,
     },
+    Export {
+        db: String,
+        snap: String,
+    },
+    Import {
+        db: String,
+        snap: String,
+        expect_sha256: Option<String>,
+    },
+    Compact {
+        db: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,6 +370,10 @@ pub fn is_valid_id(s: &str) -> bool {
 
 pub fn is_valid_db_name(s: &str) -> bool {
     s.strip_suffix(".db").is_some_and(is_valid_id)
+}
+
+pub fn is_valid_snap_name(s: &str) -> bool {
+    s.strip_suffix(".snap").is_some_and(is_valid_id)
 }
 
 pub fn is_valid_tag(s: &str) -> bool {
@@ -822,6 +838,54 @@ pub fn parse_args(raw_args: &[OsString]) -> Result<Command, ErrCode> {
                 cut,
                 format,
             })
+        }
+        "export" => {
+            if args.len() != 3 {
+                return Err(ErrCode::Usage);
+            }
+            let snap = args[2];
+            if !is_valid_snap_name(snap) {
+                return Err(ErrCode::Usage);
+            }
+            Ok(Command::Export {
+                db: db.to_owned(),
+                snap: snap.to_owned(),
+            })
+        }
+        "import" => match args.len() {
+            3 => {
+                let snap = args[2];
+                if !is_valid_snap_name(snap) {
+                    return Err(ErrCode::Usage);
+                }
+                Ok(Command::Import {
+                    db: db.to_owned(),
+                    snap: snap.to_owned(),
+                    expect_sha256: None,
+                })
+            }
+            5 => {
+                let snap = args[2];
+                if !is_valid_snap_name(snap) || args[3] != "--expect-sha256" {
+                    return Err(ErrCode::Usage);
+                }
+                let expect = args[4];
+                if !is_valid_hex64(expect) {
+                    return Err(ErrCode::Hash);
+                }
+                Ok(Command::Import {
+                    db: db.to_owned(),
+                    snap: snap.to_owned(),
+                    expect_sha256: Some(expect.to_owned()),
+                })
+            }
+            _ => Err(ErrCode::Usage),
+        },
+        "compact" => {
+            if args.len() != 2 {
+                return Err(ErrCode::Usage);
+            }
+            Ok(Command::Compact { db: db.to_owned() })
         }
         _ => Err(ErrCode::Usage),
     }

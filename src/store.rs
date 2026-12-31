@@ -27,9 +27,10 @@
 //!   `SQLITE_OPEN_NOFOLLOW` and without `SQLITE_OPEN_CREATE` or `SQLITE_OPEN_URI`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -53,6 +54,10 @@ use crate::query::{
     compute_timeline_diff, format_diff, format_query_json, format_query_plan, format_query_text,
     select_query_sql, validate_query_rows, QueryRow,
 };
+use crate::snapshot::{
+    classify_compact_postflight, compute_state_digest, parse_and_verify_snapshot,
+    serialize_snapshot, DbSnapshot, TenantSnapshot, MAX_SNAP_BYTES,
+};
 
 const APP_ID_V1: i64 = 0x4254_4131;
 const USER_VERSION_V1: i64 = 1;
@@ -60,6 +65,7 @@ const USER_VERSION_V2: i64 = 2;
 const PAGE_SIZE_V1: i64 = 4096;
 const MAX_PAGE_COUNT_V1: i64 = 4096;
 const MIN_SQLITE_VERSION_STRICT: i32 = 3_037_000;
+const SQLITE_READONLY_DBMOVED: i32 = 1032;
 
 const V1_SQL: &str = include_str!("v1.sql");
 const V2_SQL: &str = include_str!("v2.sql");
@@ -75,6 +81,12 @@ const O_NOFOLLOW: i32 = 0o100_000;
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
 )))]
 const O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4_000;
+
+#[cfg(not(target_os = "linux"))]
+const O_NONBLOCK: i32 = 0;
 
 struct ExpectedSchema {
     tables: BTreeMap<&'static str, &'static str>,
@@ -129,6 +141,11 @@ fn expected_schema(user_version: i64) -> Result<ExpectedSchema, ErrCode> {
 }
 
 fn map_sqlite_err(err: &SqlError, open_phase: bool) -> ErrCode {
+    if let Some(raw_err) = err.sqlite_error() {
+        if raw_err.extended_code.get() == SQLITE_READONLY_DBMOVED {
+            return ErrCode::Busy;
+        }
+    }
     if let Some(code) = err.sqlite_error_code() {
         match code {
             ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return ErrCode::Busy,
@@ -235,6 +252,115 @@ fn check_no_sidecars(db: &str) -> Result<(), ErrCode> {
             Err(_) => return Err(ErrCode::Store),
         }
     }
+    Ok(())
+}
+
+fn check_no_sidecars_store(db: &str) -> Result<(), ErrCode> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = format!("{db}{suffix}");
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => return Err(ErrCode::Store),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(ErrCode::Store),
+        }
+    }
+    Ok(())
+}
+
+fn check_path_absent(path: &str) -> Result<(), ErrCode> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(ErrCode::Exists),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ErrCode::Store),
+    }
+}
+
+fn fsync_parent_dir(path: &str) -> Result<(), ErrCode> {
+    let p = Path::new(path);
+    let parent = match p.parent() {
+        None => Path::new("."),
+        Some(dir) if dir.as_os_str().is_empty() => Path::new("."),
+        Some(dir) => dir,
+    };
+    let dir_file = File::open(parent).map_err(|_| ErrCode::Store)?;
+    dir_file.sync_all().map_err(|_| ErrCode::Store)
+}
+
+fn read_regular_single_link_bounded(path: &str, max_bytes: usize) -> Result<Vec<u8>, ErrCode> {
+    check_existing_regular_single_link(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let flags = O_NOFOLLOW | O_NONBLOCK;
+    if flags != 0 {
+        opts.custom_flags(flags);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(ErrCode::Missing),
+        Err(e) if e.raw_os_error() == Some(40) => return Err(ErrCode::Format),
+        Err(_) => return Err(ErrCode::Store),
+    };
+    let meta = file.metadata().map_err(|_| ErrCode::Store)?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() > max_bytes as u64 {
+        return Err(ErrCode::Format);
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| ErrCode::Store)?;
+    if buf.len() > max_bytes {
+        return Err(ErrCode::Format);
+    }
+    Ok(buf)
+}
+
+fn create_exclusive_0600_file(path: &str) -> Result<File, ErrCode> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    if O_NOFOLLOW != 0 {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists || e.raw_os_error() == Some(40) => {
+            return Err(ErrCode::Exists);
+        }
+        Err(_) => return Err(ErrCode::Store),
+    };
+    file.set_permissions(Permissions::from_mode(0o600))
+        .map_err(|_| ErrCode::Store)?;
+    let meta = file.metadata().map_err(|_| ErrCode::Store)?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.mode() & 0o7777) != 0o600 {
+        let _ = fs::remove_file(path);
+        return Err(ErrCode::Store);
+    }
+    Ok(file)
+}
+
+fn write_new_file_atomic(target: &str, data: &[u8]) -> Result<(), ErrCode> {
+    let tmp = format!("{target}.tmp");
+    check_path_absent(target)?;
+    check_path_absent(&tmp)?;
+
+    let mut file = create_exclusive_0600_file(&tmp)?;
+    if file.write_all(data).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(ErrCode::Store);
+    }
+    drop(file);
+
+    if let Err(e) = fs::hard_link(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return if e.kind() == ErrorKind::AlreadyExists {
+            Err(ErrCode::Exists)
+        } else {
+            Err(ErrCode::Store)
+        };
+    }
+    fs::remove_file(&tmp).map_err(|_| ErrCode::Store)?;
+    fsync_parent_dir(target)?;
     Ok(())
 }
 
@@ -470,6 +596,8 @@ fn cmd_init(db: &str) -> Result<String, ErrCode> {
     let vtx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
     verify_format_and_schema(&conn, true)?;
     vtx.rollback();
+    drop(conn);
+    fsync_parent_dir(db)?;
 
     Ok("OK\n".to_owned())
 }
@@ -1488,6 +1616,421 @@ fn cmd_query(
     }
 }
 
+fn verify_core_schema_strict(conn: &Connection, user_version: i64) -> Result<(), ErrCode> {
+    let expected = expected_schema(user_version)?;
+    let trigger_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_err(&e, true))?;
+    if trigger_count < 0 || trigger_count as usize != expected.triggers.len() {
+        return Err(ErrCode::Format);
+    }
+    Ok(())
+}
+
+fn verify_sqlite_integrity(conn: &Connection) -> Result<(), ErrCode> {
+    let ic_rows: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check;")
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_err(&e, false))?
+    };
+    if ic_rows.len() != 1 || ic_rows[0] != "ok" {
+        return Err(ErrCode::State);
+    }
+
+    let fk_violations: usize = {
+        let mut stmt = conn
+            .prepare("PRAGMA foreign_key_check;")
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let rows = stmt
+            .query_map([], |_r| Ok(()))
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let mut count = 0usize;
+        for r in rows {
+            r.map_err(|e| map_sqlite_err(&e, false))?;
+            count += 1;
+        }
+        count
+    };
+    if fk_violations != 0 {
+        return Err(ErrCode::State);
+    }
+    Ok(())
+}
+
+fn extract_db_snapshot(conn: &Connection, user_version: i64) -> Result<DbSnapshot, ErrCode> {
+    let tenant_names: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT tenant FROM events ORDER BY tenant COLLATE BINARY ASC")
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_err(&e, false))?
+    };
+    if tenant_names.len() > MAX_TENANTS {
+        return Err(ErrCode::State);
+    }
+
+    let mut tenants = Vec::with_capacity(tenant_names.len());
+    let mut sum_events = 0usize;
+    let mut sum_segments = 0usize;
+    let mut sum_efks = 0usize;
+    let mut sum_tfks = 0usize;
+
+    for tname in tenant_names {
+        if !is_valid_id(&tname) {
+            return Err(ErrCode::State);
+        }
+        let hist = fetch_tenant_history(conn, &tname, user_version)?;
+        if hist.head < 1 {
+            return Err(ErrCode::State);
+        }
+        verify_replay_derivation(
+            hist.head,
+            &hist.events,
+            &hist.segments,
+            &hist.event_fks,
+            &hist.temporal_fks,
+            user_version == USER_VERSION_V2,
+        )?;
+        let summary = build_journal(&tname, &hist.events, &hist.segments, &hist.event_fks)?;
+        sum_events += hist.events.len();
+        sum_segments += hist.segments.len();
+        sum_efks += hist.event_fks.len();
+        sum_tfks += hist.temporal_fks.len();
+        tenants.push(TenantSnapshot {
+            tenant: tname,
+            head: hist.head,
+            chain_hash: summary.head_hash,
+            events: hist.events,
+            segments: hist.segments,
+            event_fks: hist.event_fks,
+            temporal_fks: hist.temporal_fks,
+        });
+    }
+
+    let db_events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let db_segments: i64 = conn
+        .query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if db_events < 0
+        || db_segments < 0
+        || db_events as usize != sum_events
+        || db_segments as usize != sum_segments
+        || sum_events > MAX_EVENTS_TOTAL
+        || sum_segments > MAX_SEGMENTS_TOTAL
+    {
+        return Err(ErrCode::State);
+    }
+
+    if user_version == USER_VERSION_V2 {
+        let db_efks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM event_fks", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let db_tfks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM temporal_fks", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        if db_efks < 0
+            || db_tfks < 0
+            || db_efks as usize != sum_efks
+            || db_tfks as usize != sum_tfks
+            || sum_efks == 0
+            || sum_tfks == 0
+        {
+            return Err(ErrCode::State);
+        }
+    }
+
+    Ok(DbSnapshot {
+        schema_version: user_version,
+        tenants,
+    })
+}
+
+fn populate_db_file(tmp_path: &str, snap: &DbSnapshot) -> Result<(), ErrCode> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn =
+        Connection::open_with_flags(tmp_path, flags).map_err(|e| map_sqlite_err(&e, true))?;
+    configure_connection(&conn, true)?;
+
+    conn.execute_batch(&format!("PRAGMA page_size = {PAGE_SIZE_V1};"))
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let jmode = query_pragma_string(&conn, "PRAGMA journal_mode = DELETE;", false)?;
+    if !jmode.eq_ignore_ascii_case("delete") {
+        return Err(ErrCode::Store);
+    }
+    if query_pragma_i64(
+        &conn,
+        &format!("PRAGMA max_page_count = {MAX_PAGE_COUNT_V1};"),
+        false,
+    )? != MAX_PAGE_COUNT_V1
+    {
+        return Err(ErrCode::Store);
+    }
+
+    let tx = TxGuard::begin(&conn, "BEGIN IMMEDIATE;", false)?;
+    conn.execute_batch(&format!(
+        "PRAGMA application_id = {APP_ID_V1};\nPRAGMA user_version = {};\n",
+        snap.schema_version
+    ))
+    .map_err(|e| map_sqlite_err(&e, false))?;
+    conn.execute_batch(V1_SQL)
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    if snap.schema_version == USER_VERSION_V2 {
+        conn.execute_batch(V2_SQL)
+            .map_err(|e| map_sqlite_err(&e, false))?;
+    }
+
+    {
+        let mut ev_stmt = conn
+            .prepare(
+                "INSERT INTO events (tenant, n, request, stamp, key, lo, hi, tag) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let mut seg_stmt = conn
+            .prepare(
+                "INSERT INTO segments (tenant, key, born, dead, lo, hi, tag, origin) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+
+        for t in &snap.tenants {
+            for ev in &t.events {
+                ev_stmt
+                    .execute(params![
+                        t.tenant,
+                        ev.n,
+                        ev.request,
+                        ev.stamp,
+                        ev.key,
+                        ev.lo,
+                        ev.hi.as_deref(),
+                        ev.tag
+                    ])
+                    .map_err(|e| map_sqlite_err(&e, false))?;
+            }
+            for seg in &t.segments {
+                seg_stmt
+                    .execute(params![
+                        t.tenant,
+                        seg.key,
+                        seg.born,
+                        seg.dead,
+                        seg.lo,
+                        seg.hi.as_deref(),
+                        seg.tag,
+                        seg.origin
+                    ])
+                    .map_err(|e| map_sqlite_err(&e, false))?;
+            }
+        }
+    }
+
+    if snap.schema_version == USER_VERSION_V2 {
+        let mut efk_stmt = conn
+            .prepare("INSERT INTO event_fks (tenant, n, parent_key) VALUES (?1, ?2, ?3)")
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let mut tfk_stmt = conn
+            .prepare(
+                "INSERT INTO temporal_fks (tenant, child_key, parent_key, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        for t in &snap.tenants {
+            for efk in &t.event_fks {
+                efk_stmt
+                    .execute(params![t.tenant, efk.n, efk.parent_key])
+                    .map_err(|e| map_sqlite_err(&e, false))?;
+            }
+            for tfk in &t.temporal_fks {
+                tfk_stmt
+                    .execute(params![
+                        t.tenant,
+                        tfk.child_key,
+                        tfk.parent_key,
+                        tfk.created_at
+                    ])
+                    .map_err(|e| map_sqlite_err(&e, false))?;
+            }
+        }
+    }
+
+    tx.commit()?;
+
+    let vtx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    let uv = verify_format_and_schema(&conn, true)?;
+    if uv != snap.schema_version {
+        return Err(ErrCode::State);
+    }
+    verify_core_schema_strict(&conn, uv)?;
+    verify_sqlite_integrity(&conn)?;
+    let freelist = query_pragma_i64(&conn, "PRAGMA freelist_count;", false)?;
+    if freelist != 0 {
+        return Err(ErrCode::State);
+    }
+    vtx.rollback();
+    drop(conn);
+    Ok(())
+}
+
+fn cmd_export(db: &str, snap: &str) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+    let tmp = format!("{snap}.tmp");
+    check_path_absent(snap)?;
+    check_path_absent(&tmp)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    let user_version = verify_format_and_schema(&conn, false)?;
+    let db_snap = extract_db_snapshot(&conn, user_version)?;
+    tx.rollback();
+    drop(conn);
+
+    let (text, body_sha) = serialize_snapshot(&db_snap)?;
+    write_new_file_atomic(snap, text.as_bytes())?;
+
+    Ok(format!(
+        "OK {} {} {} {}\n",
+        db_snap.tenants.len(),
+        db_snap.total_events(),
+        db_snap.total_segments(),
+        body_sha
+    ))
+}
+
+fn cmd_import(db: &str, snap: &str, expect_sha256: Option<&str>) -> Result<String, ErrCode> {
+    let raw = read_regular_single_link_bounded(snap, MAX_SNAP_BYTES)?;
+    let (db_snap, body_sha) = parse_and_verify_snapshot(&raw, expect_sha256)?;
+
+    let tmp = format!("{db}.tmp");
+    check_path_absent(db)?;
+    check_path_absent(&tmp)?;
+    check_no_sidecars(db)?;
+    check_no_sidecars(&tmp)?;
+
+    let file = create_exclusive_0600_file(&tmp)?;
+    drop(file);
+
+    if let Err(e) = populate_db_file(&tmp, &db_snap) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let sync_res = File::open(&tmp).and_then(|f| f.sync_all());
+    if sync_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(ErrCode::Store);
+    }
+
+    // Re-check target sidecars immediately before atomic hard-link publication.
+    if let Err(e) = check_no_sidecars(db) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::hard_link(&tmp, db) {
+        let _ = fs::remove_file(&tmp);
+        return if e.kind() == ErrorKind::AlreadyExists {
+            Err(ErrCode::Exists)
+        } else {
+            Err(ErrCode::Store)
+        };
+    }
+    fs::remove_file(&tmp).map_err(|_| ErrCode::Store)?;
+    fsync_parent_dir(db)?;
+
+    Ok(format!(
+        "OK {} {} {} {}\n",
+        db_snap.tenants.len(),
+        db_snap.total_events(),
+        db_snap.total_segments(),
+        body_sha
+    ))
+}
+
+fn cmd_compact(db: &str) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+    check_no_sidecars_store(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, true)?;
+
+    // Pre-flight under BEGIN IMMEDIATE (concurrent writer -> ERR BUSY).
+    let (pre_pages, pre_freelist, pre_snap, pre_digest) = {
+        let tx = TxGuard::begin(&conn, "BEGIN IMMEDIATE;", true)?;
+        let pre_uv = verify_format_and_schema(&conn, true)?;
+        verify_core_schema_strict(&conn, pre_uv)?;
+        verify_sqlite_integrity(&conn)?;
+        let pre_pages = query_pragma_i64(&conn, "PRAGMA page_count;", false)?;
+        let pre_freelist = query_pragma_i64(&conn, "PRAGMA freelist_count;", false)?;
+        let pre_snap = extract_db_snapshot(&conn, pre_uv)?;
+        let pre_digest = compute_state_digest(&pre_snap)?;
+        tx.rollback();
+        (pre_pages, pre_freelist, pre_snap, pre_digest)
+    };
+
+    // Crash-safe in-place VACUUM on the exact same inode (zero SQLITE_READONLY_DBMOVED).
+    conn.execute_batch("VACUUM;")
+        .map_err(|e| map_sqlite_err(&e, false))?;
+
+    // Post-flight verification & tightened BUSY/STATE classification.
+    let (post_pages, post_freelist, post_snap, post_digest) = {
+        let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+        let post_uv = verify_format_and_schema(&conn, true)?;
+        verify_core_schema_strict(&conn, post_uv)?;
+        verify_sqlite_integrity(&conn)?;
+        let post_pages = query_pragma_i64(&conn, "PRAGMA page_count;", false)?;
+        let post_freelist = query_pragma_i64(&conn, "PRAGMA freelist_count;", false)?;
+        let post_snap = extract_db_snapshot(&conn, post_uv)?;
+        let post_digest = compute_state_digest(&post_snap)?;
+        tx.rollback();
+        (post_pages, post_freelist, post_snap, post_digest)
+    };
+    drop(conn);
+
+    classify_compact_postflight(
+        &pre_snap,
+        &pre_digest,
+        &post_snap,
+        &post_digest,
+        post_freelist,
+    )?;
+
+    fsync_parent_dir(db)?;
+    Ok(format!(
+        "OK {pre_pages} {post_pages} {pre_freelist} {post_digest}\n"
+    ))
+}
+
 pub fn execute(cmd: Command) -> Result<String, ErrCode> {
     match cmd {
         Command::Init { db } => cmd_init(&db),
@@ -1586,5 +2129,174 @@ pub fn execute(cmd: Command) -> Result<String, ErrCode> {
             cut,
             format,
         ),
+        Command::Export { db, snap } => cmd_export(&db, &snap),
+        Command::Import {
+            db,
+            snap,
+            expect_sha256,
+        } => cmd_import(&db, &snap, expect_sha256.as_deref()),
+        Command::Compact { db } => cmd_compact(&db),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("bt-audit-store-test-{tag}-{pid}-{n}"));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("chmod 0700");
+            Self { path: dir }
+        }
+
+        fn file_str(&self, name: &str) -> String {
+            self.path.join(name).to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn fsync_parent_dir_handles_bare_basename() {
+        assert_eq!(fsync_parent_dir("demo.db"), Ok(()));
+    }
+
+    #[test]
+    fn in_place_vacuum_preserves_inode_and_preopened_writer_succeeds_without_dbmoved() {
+        let td = TempDirGuard::new("vacuum");
+        let db = td.file_str("v.db");
+        assert_eq!(cmd_init(&db), Ok("OK\n".to_owned()));
+        assert_eq!(
+            put_inner(
+                &db,
+                "a",
+                "r1",
+                "2026-03-01T00:00:00Z",
+                "p",
+                "2026-03-01",
+                Some("2026-04-01"),
+                "PLAN",
+                None,
+            ),
+            Ok("OK 1\n".to_owned())
+        );
+
+        let pre_ino = fs::symlink_metadata(&db).expect("pre stat").ino();
+
+        // Open a second connection BEFORE compact to prove zero SQLITE_READONLY_DBMOVED.
+        let pre_conn = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .expect("pre-open");
+        configure_connection(&pre_conn, true).expect("configure pre-open");
+
+        let compact_out = cmd_compact(&db).expect("compact ok");
+        assert!(compact_out.starts_with("OK "));
+
+        let post_ino = fs::symlink_metadata(&db).expect("post stat").ino();
+        assert_eq!(pre_ino, post_ino, "in-place VACUUM must preserve inode");
+
+        // Pre-opened connection commits cleanly after VACUUM without DBMOVED!
+        let tx = TxGuard::begin(&pre_conn, "BEGIN IMMEDIATE;", false).expect("begin");
+        pre_conn
+            .execute(
+                "INSERT INTO events (tenant, n, request, stamp, key, lo, hi, tag) \
+                 VALUES ('a', 2, 'r2', '2026-03-02T00:00:00Z', 'x', '2026-03-05', '2026-03-10', 'RED')",
+                [],
+            )
+            .expect("insert on pre-opened conn");
+        pre_conn
+            .execute(
+                "INSERT INTO segments (tenant, key, born, dead, lo, hi, tag, origin) \
+                 VALUES ('a', 'x', 2, NULL, '2026-03-05', '2026-03-10', 'RED', 2)",
+                [],
+            )
+            .expect("insert seg on pre-opened conn");
+        tx.commit().expect("commit on pre-opened conn");
+    }
+
+    #[test]
+    fn compact_concurrent_head_advance_classified_as_busy() {
+        let td = TempDirGuard::new("busy");
+        let db = td.file_str("b.db");
+        assert_eq!(cmd_init(&db), Ok("OK\n".to_owned()));
+        assert_eq!(
+            put_inner(
+                &db,
+                "a",
+                "r1",
+                "2026-03-01T00:00:00Z",
+                "x",
+                "2026-03-01",
+                Some("2026-04-01"),
+                "BLUE",
+                None,
+            ),
+            Ok("OK 1\n".to_owned())
+        );
+
+        let conn = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .expect("open pre");
+        configure_connection(&conn, false).expect("cfg");
+        let pre_snap = extract_db_snapshot(&conn, USER_VERSION_V1).expect("pre snap");
+        let pre_digest = compute_state_digest(&pre_snap).expect("pre digest");
+        drop(conn);
+
+        // Concurrent writer commits event 2.
+        assert_eq!(
+            put_inner(
+                &db,
+                "a",
+                "r2",
+                "2026-03-02T00:00:00Z",
+                "x",
+                "2026-03-10",
+                Some("2026-03-15"),
+                "RED",
+                None,
+            ),
+            Ok("OK 2\n".to_owned())
+        );
+
+        let conn2 = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .expect("open post");
+        configure_connection(&conn2, false).expect("cfg2");
+        let post_snap = extract_db_snapshot(&conn2, USER_VERSION_V1).expect("post snap");
+        let post_digest = compute_state_digest(&post_snap).expect("post digest");
+        drop(conn2);
+
+        assert_eq!(
+            classify_compact_postflight(&pre_snap, &pre_digest, &post_snap, &post_digest, 0),
+            Err(ErrCode::Busy)
+        );
+        // Even if the concurrent commit landed after VACUUM and left free pages, still BUSY!
+        assert_eq!(
+            classify_compact_postflight(&pre_snap, &pre_digest, &post_snap, &post_digest, 4),
+            Err(ErrCode::Busy)
+        );
     }
 }

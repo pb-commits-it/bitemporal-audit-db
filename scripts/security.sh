@@ -578,7 +578,7 @@ for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
             rel = os.path.relpath(os.path.join(dirpath, fn), repo).replace(os.sep, "/")
             found_rs.append(rel)
 
-expected_rs = ["src/domain.rs", "src/hash.rs", "src/main.rs", "src/query.rs", "src/store.rs"]
+expected_rs = ["src/domain.rs", "src/hash.rs", "src/main.rs", "src/query.rs", "src/snapshot.rs", "src/store.rs"]
 if sorted(found_rs) != expected_rs:
     sys.stderr.write(f"expected exact Rust files {expected_rs!r}, found {sorted(found_rs)!r}\n")
     sys.exit(1)

@@ -15,6 +15,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ if sys.version_info < (3, 11):
     sys.stderr.write("HARNESS ERROR: Python >= 3.11 is required\n")
     sys.exit(2)
 
-AVAILABLE_SUITES: tuple[str, ...] = ("fk", "chain", "diff")
+AVAILABLE_SUITES: tuple[str, ...] = ("fk", "chain", "diff", "snapshot")
 
 GOLDEN_H0_A = "19c90a7fef88ba110b32f3a0b77642f9f7ab6578785ce21fba4358c910ee5186"
 GOLDEN_H1_A = "73f00b12f01f240c104c766cc3ee5f79a0c197e94039c636c9d2aca10bcaff35"
@@ -1246,6 +1247,542 @@ class Driver:
             )
             self.bump("diff_checks", 21)
 
+    # ------------------------------------------------------------------
+    # Suite: snapshot (export, import, stale-sidecar guards, compact)
+    # ------------------------------------------------------------------
+    def run_suite_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bt-audit-v2-snap-") as td:
+            os.chmod(td, 0o700)
+            cwd = pathlib.Path(td)
+
+            # 1. Empty v1 round-trip (export -> import -> export byte-identical, 0600, nlink == 1).
+            self.expect_cli(cwd, ["e0.db", "init"], "snap.empty.init", exp_rc=0, exp_out="OK\n")
+            rc, out0, err0 = self.run_cli(cwd, ["e0.db", "export", "e0.snap"], "snap.empty.export1")
+            check(rc == 0 and err0 == "" and out0.startswith("OK 0 0 0 "), f"snap: empty export1 failed: {out0!r} {err0!r}")
+            sha0 = out0.strip().split()[-1]
+            st_snap0 = os.lstat(cwd / "e0.snap")
+            check(stat.S_IMODE(st_snap0.st_mode) == 0o600 and st_snap0.st_nlink == 1, "snap: e0.snap mode/nlink")
+            self.expect_cli(
+                cwd,
+                ["e0_imp.db", "import", "e0.snap", "--expect-sha256", sha0],
+                "snap.empty.import",
+                exp_rc=0,
+                exp_out=f"OK 0 0 0 {sha0}\n",
+            )
+            st_db0 = os.lstat(cwd / "e0_imp.db")
+            check(stat.S_IMODE(st_db0.st_mode) == 0o600 and st_db0.st_nlink == 1, "snap: e0_imp.db mode/nlink")
+            self.expect_cli(
+                cwd,
+                ["e0_imp.db", "export", "e0_rt.snap"],
+                "snap.empty.export2",
+                exp_rc=0,
+                exp_out=f"OK 0 0 0 {sha0}\n",
+            )
+            check(
+                (cwd / "e0.snap").read_bytes() == (cwd / "e0_rt.snap").read_bytes(),
+                "snap: empty v1 round-trip bytes differ",
+            )
+
+            # 2. Multi-tenant v1 round-trip.
+            self.expect_cli(cwd, ["m1.db", "init"], "snap.v1.init", exp_rc=0, exp_out="OK\n")
+            self.expect_cli(
+                cwd,
+                ["m1.db", "put", "a", "r1", "2026-03-01T00:00:00Z", "x", "2026-03-10", "2026-04-01", "BLUE"],
+                "snap.v1.p1",
+                exp_rc=0,
+                exp_out="OK 1\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["m1.db", "put", "a", "r2", "2026-03-02T00:00:00Z", "x", "2026-03-14", "2026-03-18", "RED"],
+                "snap.v1.p2",
+                exp_rc=0,
+                exp_out="OK 2\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["m1.db", "put", "b", "r1", "2026-03-03T00:00:00Z", "y", "2026-03-01", "inf", "GREEN"],
+                "snap.v1.p3",
+                exp_rc=0,
+                exp_out="OK 1\n",
+            )
+            rc, out1, err1 = self.run_cli(cwd, ["m1.db", "export", "m1.snap"], "snap.v1.export1")
+            check(rc == 0 and err1 == "" and out1.startswith("OK 2 3 5 "), f"snap: v1 export1 failed: {out1!r}")
+            sha1 = out1.strip().split()[-1]
+            self.expect_cli(
+                cwd,
+                ["m1_imp.db", "import", "m1.snap", "--expect-sha256", sha1],
+                "snap.v1.import",
+                exp_rc=0,
+                exp_out=f"OK 2 3 5 {sha1}\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["m1_imp.db", "export", "m1_rt.snap"],
+                "snap.v1.export2",
+                exp_rc=0,
+                exp_out=f"OK 2 3 5 {sha1}\n",
+            )
+            check(
+                (cwd / "m1.snap").read_bytes() == (cwd / "m1_rt.snap").read_bytes(),
+                "snap: multi-tenant v1 round-trip bytes differ",
+            )
+            # Export onto existing .snap -> ERR EXISTS
+            self.expect_cli(
+                cwd,
+                ["m1.db", "export", "m1.snap"],
+                "snap.v1.export_exists",
+                exp_rc=3,
+                exp_err="ERR EXISTS\n",
+            )
+
+            # 3. Multi-tenant v2 round-trip WITH ONE FK-FREE TENANT (database-wide zero-FK check!).
+            self.expect_cli(cwd, ["m2.db", "init"], "snap.v2.init", exp_rc=0, exp_out="OK\n")
+            self.expect_cli(
+                cwd,
+                ["m2.db", "put", "a", "r1", "2026-03-01T00:00:00Z", "p", "2026-03-01", "2026-04-01", "PLAN"],
+                "snap.v2.a_p1",
+                exp_rc=0,
+                exp_out="OK 1\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["m2.db", "put-fk", "a", "r2", "2026-03-02T00:00:00Z", "c", "2026-03-10", "2026-03-20", "SUB", "p"],
+                "snap.v2.a_c1",
+                exp_rc=0,
+                exp_out="OK 2\n",
+            )
+            # Tenant b never uses put-fk!
+            self.expect_cli(
+                cwd,
+                ["m2.db", "put", "b", "r1", "2026-03-03T00:00:00Z", "x", "2026-03-05", "2026-03-25", "GRAY"],
+                "snap.v2.b_plain",
+                exp_rc=0,
+                exp_out="OK 1\n",
+            )
+            rc, out2, err2 = self.run_cli(cwd, ["m2.db", "export", "m2.snap"], "snap.v2.export1")
+            check(rc == 0 and err2 == "" and out2.startswith("OK 2 3 3 "), f"snap: v2 export1 failed: {out2!r}")
+            sha2 = out2.strip().split()[-1]
+            self.expect_cli(
+                cwd,
+                ["m2_imp.db", "import", "m2.snap", "--expect-sha256", sha2],
+                "snap.v2.import",
+                exp_rc=0,
+                exp_out=f"OK 2 3 3 {sha2}\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["m2_imp.db", "export", "m2_rt.snap"],
+                "snap.v2.export2",
+                exp_rc=0,
+                exp_out=f"OK 2 3 3 {sha2}\n",
+            )
+            check(
+                (cwd / "m2.snap").read_bytes() == (cwd / "m2_rt.snap").read_bytes(),
+                "snap: multi-tenant v2 round-trip bytes differ",
+            )
+            # Verify FK-free tenant b succeeds on verify-chain AND preventive FK holds on imported v2 DB!
+            hb_v2, _ = oracle_chain_from_db(cwd / "m2_imp.db", "b")
+            self.expect_cli(
+                cwd,
+                ["m2_imp.db", "verify-chain", "b", hb_v2],
+                "snap.v2.fk_free_tenant_verify_chain",
+                exp_rc=0,
+                exp_out=f"OK 1 {hb_v2}\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["m2_imp.db", "put", "a", "r3", "2026-03-04T00:00:00Z", "p", "2026-03-12", "2026-03-15", "HOLE"],
+                "snap.v2.imported_preventive_fk",
+                exp_rc=3,
+                exp_err="ERR REFINT\n",
+            )
+            self.bump("snap_checks", 19)
+
+            # 4. Stale-sidecar rejection on import (-journal, -wal, -shm, dangling symlink, .tmp-journal).
+            side_dir = cwd / "sidecars"
+            side_dir.mkdir(mode=0o700)
+            shutil.copyfile(cwd / "m1.snap", side_dir / "src.snap")
+            os.chmod(side_dir / "src.snap", 0o600)
+            for idx, suffix in enumerate(("-journal", "-wal", "-shm"), 1):
+                dbn = f"sc{idx}.db"
+                (side_dir / (dbn + suffix)).write_bytes(b"stale-sidecar")
+                self.expect_cli(
+                    side_dir,
+                    [dbn, "import", "src.snap"],
+                    f"snap.sidecar.{suffix}",
+                    exp_rc=3,
+                    exp_err="ERR EXISTS\n",
+                )
+                check(not (side_dir / dbn).exists(), f"snap: {dbn} created despite {suffix}")
+                check(not (side_dir / (dbn + ".tmp")).exists(), f"snap: {dbn}.tmp leaked")
+
+            # Dangling symlink sidecar -> ERR EXISTS
+            os.symlink("missing_target", side_dir / "sc4.db-journal")
+            self.expect_cli(
+                side_dir,
+                ["sc4.db", "import", "src.snap"],
+                "snap.sidecar.dangling_symlink",
+                exp_rc=3,
+                exp_err="ERR EXISTS\n",
+            )
+            check(not (side_dir / "sc4.db").exists(), "snap: sc4.db created despite dangling symlink")
+            check(not (side_dir / "sc4.db.tmp").exists(), "snap: sc4.db.tmp leaked")
+
+            # Stale <DB>.tmp-journal -> ERR EXISTS
+            (side_dir / "sc5.db.tmp-journal").write_bytes(b"stale-tmp-journal")
+            self.expect_cli(
+                side_dir,
+                ["sc5.db", "import", "src.snap"],
+                "snap.sidecar.tmp_journal",
+                exp_rc=3,
+                exp_err="ERR EXISTS\n",
+            )
+            check(not (side_dir / "sc5.db").exists(), "snap: sc5.db created despite .tmp-journal")
+            check(not (side_dir / "sc5.db.tmp").exists(), "snap: sc5.db.tmp leaked")
+
+            # Once orphaned -journal is removed, import succeeds and integrity_check is ok.
+            (side_dir / "sc1.db-journal").unlink()
+            self.expect_cli(
+                side_dir,
+                ["sc1.db", "import", "src.snap"],
+                "snap.sidecar.after_cleanup_ok",
+                exp_rc=0,
+                exp_out=f"OK 2 3 5 {sha1}\n",
+            )
+            self.bump("snap_checks", 6)
+
+            # 5. Untrusted .snap hardening: FIFO, symlink, hard-link (nlink=2), oversized (> 262144).
+            hard_dir = cwd / "hardening"
+            hard_dir.mkdir(mode=0o700)
+            shutil.copyfile(cwd / "m1.snap", hard_dir / "base.snap")
+            os.chmod(hard_dir / "base.snap", 0o600)
+
+            os.mkfifo(hard_dir / "fifo.snap", 0o600)
+            self.expect_cli(
+                hard_dir,
+                ["out1.db", "import", "fifo.snap"],
+                "snap.hard.fifo",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+            check(not (hard_dir / "out1.db").exists(), "snap: out1.db created on FIFO")
+
+            os.symlink("base.snap", hard_dir / "sym.snap")
+            self.expect_cli(
+                hard_dir,
+                ["out2.db", "import", "sym.snap"],
+                "snap.hard.symlink",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+            check(not (hard_dir / "out2.db").exists(), "snap: out2.db created on symlink")
+
+            os.link(hard_dir / "base.snap", hard_dir / "hl.snap")
+            self.expect_cli(
+                hard_dir,
+                ["out3.db", "import", "hl.snap"],
+                "snap.hard.hardlink",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+            check(not (hard_dir / "out3.db").exists(), "snap: out3.db created on hardlink")
+
+            (hard_dir / "big.snap").write_bytes(b"A" * 262145)
+            os.chmod(hard_dir / "big.snap", 0o600)
+            self.expect_cli(
+                hard_dir,
+                ["out4.db", "import", "big.snap"],
+                "snap.hard.oversize",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+            check(not (hard_dir / "out4.db").exists(), "snap: out4.db created on oversize")
+            self.bump("snap_checks", 4)
+
+            # 6. Corruption vs tamper, non-derivable omitted-birth, zero-FK v2, head=0, bad int, dup req.
+            bad_dir = cwd / "bad_snaps"
+            bad_dir.mkdir(mode=0o700)
+            m1_bytes = (cwd / "m1.snap").read_bytes()
+            # (a) Flipped byte without pin -> ERR FORMAT
+            flipped = m1_bytes.replace(b"BLUE", b"CLUE", 1)
+            (bad_dir / "corrupt.snap").write_bytes(flipped)
+            os.chmod(bad_dir / "corrupt.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b1.db", "import", "corrupt.snap"],
+                "snap.bad.flipped_format",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+            # (b) Recomputed .snap with mismatched --expect-sha256 -> ERR TAMPER
+            (bad_dir / "valid.snap").write_bytes(m1_bytes)
+            os.chmod(bad_dir / "valid.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b2.db", "import", "valid.snap", "--expect-sha256", "0" * 64],
+                "snap.bad.tamper_pin",
+                exp_rc=4,
+                exp_err="ERR TAMPER\n",
+            )
+            # (c) Bad --expect-sha256 syntax -> ERR HASH
+            self.expect_cli(
+                bad_dir,
+                ["b2.db", "import", "valid.snap", "--expect-sha256", "NOTHEX"],
+                "snap.bad.hash_syntax",
+                exp_rc=2,
+                exp_err="ERR HASH\n",
+            )
+
+            # (d) Non-derivable omitted-birth RED/BLUE/ABSENT with valid recomputed chain & SHA256 -> ERR STATE
+            self.expect_cli(bad_dir, ["src_om.db", "init"], "snap.om.init", exp_rc=0, exp_out="OK\n")
+            self.expect_cli(
+                bad_dir,
+                ["src_om.db", "put", "a", "r1", "2026-03-10T09:00:00Z", "x", "2026-03-10", "2026-04-01", "BLUE"],
+                "snap.om.p1",
+                exp_rc=0,
+                exp_out="OK 1\n",
+            )
+            self.expect_cli(
+                bad_dir,
+                ["src_om.db", "put", "a", "r2", "2026-03-12T09:00:00Z", "x", "2026-03-14", "2026-03-18", "RED"],
+                "snap.om.p2",
+                exp_rc=0,
+                exp_out="OK 2\n",
+            )
+            c_om = sqlite3.connect(str(bad_dir / "src_om.db"), isolation_level=None)
+            try:
+                trig_sql = c_om.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='segments_no_delete'"
+                ).fetchone()[0]
+                c_om.execute("DROP TRIGGER segments_no_delete")
+                c_om.execute("DELETE FROM segments WHERE tenant='a' AND born=2 AND lo >= '2026-03-14'")
+                c_om.execute(trig_sql)
+            finally:
+                c_om.close()
+            om_ch, _ = oracle_chain_from_db(bad_dir / "src_om.db", "a")
+            om_body = (
+                "BT-AUDIT-SNAP 2\n"
+                "SCHEMA 1\n"
+                "TENANTS 1\n"
+                f"TENANT a 2 {om_ch}\n"
+                "T 1 r1 2026-03-10T09:00:00Z x 2026-03-10 2026-04-01 BLUE\n"
+                "T 2 r2 2026-03-12T09:00:00Z x 2026-03-14 2026-03-18 RED\n"
+                "R 1 2 x 2026-03-10 2026-04-01 BLUE 1\n"
+                "R 2 inf x 2026-03-10 2026-03-14 BLUE 1\n"
+            ).encode("ascii")
+            om_full = om_body + f"SHA256 {hashlib.sha256(om_body).hexdigest()}\n".encode("ascii")
+            (bad_dir / "omitted.snap").write_bytes(om_full)
+            os.chmod(bad_dir / "omitted.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b3.db", "import", "omitted.snap"],
+                "snap.bad.omitted_birth_state",
+                exp_rc=4,
+                exp_err="ERR STATE\n",
+            )
+            check(not (bad_dir / "b3.db").exists(), "snap: b3.db created on non-derivable snapshot")
+
+            # (e) Zero-FK SCHEMA 2 snapshot -> ERR STATE
+            v1_lines = m1_bytes.decode("ascii").splitlines()[:-1]
+            v1_lines[1] = "SCHEMA 2"
+            zfk_body = ("\n".join(v1_lines) + "\n").encode("ascii")
+            zfk_full = zfk_body + f"SHA256 {hashlib.sha256(zfk_body).hexdigest()}\n".encode("ascii")
+            (bad_dir / "zerofk.snap").write_bytes(zfk_full)
+            os.chmod(bad_dir / "zerofk.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b4.db", "import", "zerofk.snap"],
+                "snap.bad.zero_fk_v2_state",
+                exp_rc=4,
+                exp_err="ERR STATE\n",
+            )
+            check(not (bad_dir / "b4.db").exists(), "snap: b4.db created on zero-FK v2 snapshot")
+
+            # (f) TENANT head == 0 -> ERR FORMAT
+            h0_body = f"BT-AUDIT-SNAP 2\nSCHEMA 1\nTENANTS 1\nTENANT a 0 {GOLDEN_H0_A}\n".encode("ascii")
+            h0_full = h0_body + f"SHA256 {hashlib.sha256(h0_body).hexdigest()}\n".encode("ascii")
+            (bad_dir / "head0.snap").write_bytes(h0_full)
+            os.chmod(bad_dir / "head0.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b5.db", "import", "head0.snap"],
+                "snap.bad.head_zero_format",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+
+            # (g) Non-canonical integer (01) -> ERR FORMAT
+            nc_body = (
+                "BT-AUDIT-SNAP 2\n"
+                "SCHEMA 1\n"
+                "TENANTS 01\n"
+                f"TENANT a 1 {GOLDEN_H1_A}\n"
+                "T 1 r1 2026-03-10T09:00:00Z x 2026-03-10 2026-04-01 BLUE\n"
+                "R 1 inf x 2026-03-10 2026-04-01 BLUE 1\n"
+            ).encode("ascii")
+            nc_full = nc_body + f"SHA256 {hashlib.sha256(nc_body).hexdigest()}\n".encode("ascii")
+            (bad_dir / "noncanon.snap").write_bytes(nc_full)
+            os.chmod(bad_dir / "noncanon.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b6.db", "import", "noncanon.snap"],
+                "snap.bad.noncanon_int_format",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+
+            # (h) Duplicate request -> ERR STATE
+            dup_body = (
+                "BT-AUDIT-SNAP 2\n"
+                "SCHEMA 1\n"
+                "TENANTS 1\n"
+                f"TENANT a 2 {GOLDEN_H1_A}\n"
+                "T 1 r1 2026-03-10T09:00:00Z x 2026-03-10 2026-04-01 BLUE\n"
+                "T 2 r1 2026-03-11T09:00:00Z y 2026-03-10 2026-04-01 RED\n"
+                "R 1 inf x 2026-03-10 2026-04-01 BLUE 1\n"
+                "R 2 inf y 2026-03-10 2026-04-01 RED 2\n"
+            ).encode("ascii")
+            dup_full = dup_body + f"SHA256 {hashlib.sha256(dup_body).hexdigest()}\n".encode("ascii")
+            (bad_dir / "dupreq.snap").write_bytes(dup_full)
+            os.chmod(bad_dir / "dupreq.snap", 0o600)
+            self.expect_cli(
+                bad_dir,
+                ["b7.db", "import", "dupreq.snap"],
+                "snap.bad.dup_request_state",
+                exp_rc=4,
+                exp_err="ERR STATE\n",
+            )
+            self.bump("snap_checks", 11)
+
+            # 7. In-place VACUUM compact on v1 and multi-tenant v2 (with FK-free tenant):
+            #    freelist reclamation, same inode, exact state_digest, pre-opened writer, BUSY, STORE, FORMAT.
+            cmp_dir = cwd / "compact"
+            cmp_dir.mkdir(mode=0o700)
+            for label, src_name, exp_uv, exp_sha in (
+                ("v1", "m1.db", 1, sha1),
+                ("v2", "m2.db", 2, sha2),
+            ):
+                dst_name = f"cmp_{label}.db"
+                dst_path = cmp_dir / dst_name
+                shutil.copyfile(cwd / src_name, dst_path)
+                os.chmod(dst_path, 0o600)
+                # Inflate real SQLite freelist pages while leaving schema identical!
+                c_pad = sqlite3.connect(str(dst_path), isolation_level=None)
+                try:
+                    c_pad.execute("CREATE TABLE scratch_pad(id INTEGER PRIMARY KEY, p BLOB) STRICT")
+                    c_pad.executemany(
+                        "INSERT INTO scratch_pad VALUES (?, ?)",
+                        [(i, b"Z" * 3500) for i in range(1, 61)],
+                    )
+                    c_pad.execute("DROP TABLE scratch_pad")
+                    fl_before = c_pad.execute("PRAGMA freelist_count").fetchone()[0]
+                    pg_before = c_pad.execute("PRAGMA page_count").fetchone()[0]
+                finally:
+                    c_pad.close()
+                check(fl_before > 0, f"snap: expected freelist > 0 for {label}, got {fl_before}")
+                ino_before = os.lstat(dst_path).st_ino
+
+                # Hold a pre-opened connection across in-place VACUUM (must NOT get DBMOVED).
+                pre_conn = sqlite3.connect(str(dst_path), isolation_level=None)
+                try:
+                    rc, cout, cerr = self.run_cli(
+                        cmp_dir, [dst_name, "compact"], f"snap.compact.{label}.ok"
+                    )
+                    check(rc == 0 and cerr == "", f"snap: compact {label} failed: rc={rc} err={cerr!r}")
+                    parts = cout.strip().split()
+                    check(len(parts) == 5 and parts[0] == "OK", f"snap: bad compact output {cout!r}")
+                    c_pre_p, c_post_p, c_fl, c_dig = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
+                    check(c_pre_p == pg_before and c_fl == fl_before, f"snap: pre counts mismatch {parts!r}")
+                    check(c_post_p < c_pre_p, f"snap: compact {label} did not shrink pages ({c_pre_p} -> {c_post_p})")
+                    check(c_dig == exp_sha, f"snap: compact {label} digest mismatch {c_dig} != {exp_sha}")
+                    check(os.lstat(dst_path).st_ino == ino_before, f"snap: compact {label} changed inode")
+
+                    uv_after = pre_conn.execute("PRAGMA user_version").fetchone()[0]
+                    fl_after = pre_conn.execute("PRAGMA freelist_count").fetchone()[0]
+                    check(uv_after == exp_uv and fl_after == 0, f"snap: post uv={uv_after} fl={fl_after}")
+                    # Verify pre-opened writer connection can still begin/commit on same inode!
+                    pre_conn.execute("BEGIN IMMEDIATE")
+                    pre_conn.execute("ROLLBACK")
+                finally:
+                    pre_conn.close()
+
+            # Concurrent BEGIN IMMEDIATE -> compact returns ERR BUSY (exit 4)
+            lock_conn = sqlite3.connect(str(cmp_dir / "cmp_v1.db"), isolation_level=None)
+            try:
+                lock_conn.execute("BEGIN IMMEDIATE")
+                self.expect_cli(
+                    cmp_dir,
+                    ["cmp_v1.db", "compact"],
+                    "snap.compact.busy",
+                    exp_rc=4,
+                    exp_err="ERR BUSY\n",
+                )
+            finally:
+                lock_conn.execute("ROLLBACK")
+                lock_conn.close()
+
+            # Hot journal sidecar -> compact returns ERR STORE (exit 4)
+            shutil.copyfile(cmp_dir / "cmp_v1.db", cmp_dir / "hot.db")
+            os.chmod(cmp_dir / "hot.db", 0o600)
+            (cmp_dir / "hot.db-journal").write_bytes(b"hot-journal")
+            self.expect_cli(
+                cmp_dir,
+                ["hot.db", "compact"],
+                "snap.compact.hot_journal_store",
+                exp_rc=4,
+                exp_err="ERR STORE\n",
+            )
+
+            # Extra segments trigger -> compact returns ERR FORMAT (exit 3)
+            shutil.copyfile(cmp_dir / "cmp_v1.db", cmp_dir / "trig.db")
+            os.chmod(cmp_dir / "trig.db", 0o600)
+            c_tr = sqlite3.connect(str(cmp_dir / "trig.db"), isolation_level=None)
+            try:
+                c_tr.execute(
+                    "CREATE TRIGGER trig_extra AFTER INSERT ON segments BEGIN SELECT 1; END;"
+                )
+            finally:
+                c_tr.close()
+            self.expect_cli(
+                cmp_dir,
+                ["trig.db", "compact"],
+                "snap.compact.extra_trigger_format",
+                exp_rc=3,
+                exp_err="ERR FORMAT\n",
+            )
+
+            # Zero-FK user_version=2 DB -> export and compact return ERR STATE (exit 4)
+            shutil.copyfile(cmp_dir / "cmp_v2.db", cmp_dir / "zfk_db.db")
+            os.chmod(cmp_dir / "zfk_db.db", 0o600)
+            c_zf = sqlite3.connect(str(cmp_dir / "zfk_db.db"), isolation_level=None)
+            try:
+                t1 = c_zf.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='temporal_fks_no_delete'").fetchone()[0]
+                t2 = c_zf.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='event_fks_no_delete'").fetchone()[0]
+                c_zf.execute("DROP TRIGGER temporal_fks_no_delete")
+                c_zf.execute("DROP TRIGGER event_fks_no_delete")
+                c_zf.execute("DELETE FROM temporal_fks")
+                c_zf.execute("DELETE FROM event_fks")
+                c_zf.execute(t1)
+                c_zf.execute(t2)
+            finally:
+                c_zf.close()
+            self.expect_cli(
+                cmp_dir,
+                ["zfk_db.db", "export", "zfk_out.snap"],
+                "snap.zero_fk_db.export_state",
+                exp_rc=4,
+                exp_err="ERR STATE\n",
+            )
+            self.expect_cli(
+                cmp_dir,
+                ["zfk_db.db", "compact"],
+                "snap.zero_fk_db.compact_state",
+                exp_rc=4,
+                exp_err="ERR STATE\n",
+            )
+            self.bump("snap_checks", 7)
+
 
 def parse_suites(raw: str) -> list[str]:
     if raw == "all":
@@ -1291,6 +1828,7 @@ def main(argv: list[str]) -> int:
         "fk": driver.run_suite_fk,
         "chain": driver.run_suite_chain,
         "diff": driver.run_suite_diff,
+        "snapshot": driver.run_suite_snapshot,
     }
     try:
         for suite in suites:
