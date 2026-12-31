@@ -132,7 +132,35 @@ ATTRIBUTION_TRAILER_PATTERNS: list[re.Pattern[str]] = [
 
 AUTHOR_LINE_RE = re.compile(r"^author (.+) (\d+) ([+-]\d{4})$")
 COMMITTER_LINE_RE = re.compile(r"^committer (.+) (\d+) ([+-]\d{4})$")
+TAGGER_LINE_RE = re.compile(r"^tagger (.+) (\d+) ([+-]\d{4})$")
+RELEASE_TAG_RE = re.compile(
+    r"^refs/tags/v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$"
+)
 COPYRIGHT_RE = re.compile(r"^Copyright \(c\) 2026 \S+.*$", re.MULTILINE)
+STRICT_TOP_LEVEL_ALLOWED = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        "LICENSE",
+        "README.md",
+        "src",
+        "tests",
+        "scripts",
+        "docs",
+    }
+)
+
+
+def require_bytes(val: object, ctx: str) -> bytes:
+    if not isinstance(val, bytes):
+        raise RuntimeError(f"expected bytes output from {ctx}")
+    return val
+
+
+def require_str(val: object, ctx: str) -> str:
+    if not isinstance(val, str):
+        raise RuntimeError(f"expected text output from {ctx}")
+    return val
 
 
 def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -279,7 +307,9 @@ def check_license_and_cargo(
     return errors
 
 
-def check_working_tree(repo: str) -> tuple[list[str], dict[str, str], int]:
+def check_working_tree(
+    repo: str, *, strict_tree: bool = False
+) -> tuple[list[str], dict[str, str], int]:
     errors: list[str] = []
     wt_hashes: dict[str, str] = {}
     file_count = 0
@@ -291,6 +321,13 @@ def check_working_tree(repo: str) -> tuple[list[str], dict[str, str], int]:
             dirnames.remove(".git")
         if dirpath == repo and ".git" in filenames:
             filenames.remove(".git")
+
+        if strict_tree and dirpath == repo:
+            for top_name in list(dirnames) + list(filenames):
+                if top_name not in STRICT_TOP_LEVEL_ALLOWED:
+                    errors.append(
+                        f"working-tree unexpected top-level entry (--strict-tree): {top_name}"
+                    )
 
         for dname in list(dirnames):
             full_d = os.path.join(dirpath, dname)
@@ -355,12 +392,14 @@ def check_commit_tree_paths(
     errors: list[str] = []
     reported: set[tuple[str, str]] = set()
     for commit in commits:
-        out = run_git(
-            repo,
-            ["ls-tree", "-r", "--full-tree", "--name-only", "-z", commit],
-            text=False,
-        ).stdout
-        assert isinstance(out, bytes)
+        out = require_bytes(
+            run_git(
+                repo,
+                ["ls-tree", "-r", "--full-tree", "--name-only", "-z", commit],
+                text=False,
+            ).stdout,
+            "ls-tree",
+        )
         for raw_path in out.split(b"\x00"):
             if not raw_path:
                 continue
@@ -374,13 +413,25 @@ def check_commit_tree_paths(
     return errors
 
 
-def check_head_tree(repo: str, wt_hashes: dict[str, str]) -> list[str]:
+def check_head_tree(
+    repo: str, wt_hashes: dict[str, str], *, strict_tree: bool = False
+) -> list[str]:
     errors: list[str] = []
-    raw_tree = run_git(
-        repo, ["ls-tree", "-r", "--full-tree", "-z", "HEAD"], text=False
-    ).stdout
-    assert isinstance(raw_tree, bytes)
+    raw_tree = require_bytes(
+        run_git(
+            repo, ["ls-tree", "-r", "--full-tree", "-z", "HEAD"], text=False
+        ).stdout,
+        "ls-tree HEAD",
+    )
+    reported_top: set[str] = set()
     for mode, obj_type, oid, rel in parse_ls_tree_z(raw_tree):
+        if strict_tree:
+            parts = pathlib.PurePosixPath(rel).parts
+            if parts and parts[0] not in STRICT_TOP_LEVEL_ALLOWED and parts[0] not in reported_top:
+                reported_top.add(parts[0])
+                errors.append(
+                    f"HEAD tree unexpected top-level entry (--strict-tree): {parts[0]}"
+                )
         forb = check_forbidden_relpath(rel)
         if forb:
             errors.append(f"HEAD tree {forb}")
@@ -389,8 +440,10 @@ def check_head_tree(repo: str, wt_hashes: dict[str, str]) -> list[str]:
             continue
         if obj_type != "blob":
             continue
-        blob = run_git(repo, ["cat-file", "blob", oid], text=False).stdout
-        assert isinstance(blob, bytes)
+        blob = require_bytes(
+            run_git(repo, ["cat-file", "blob", oid], text=False).stdout,
+            "cat-file blob",
+        )
         blob_sha = hashlib.sha256(blob).hexdigest()
         if wt_hashes.get(rel) != blob_sha:
             errors.extend(scan_text_bytes(f"HEAD:{rel}", blob, TIP_BANNED_PATTERNS))
@@ -414,8 +467,11 @@ def check_commit_message_trailers(
         text=True,
         input_data=message,
     )
-    assert isinstance(proc.stdout, str)
-    parsed = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    parsed = [
+        ln.strip()
+        for ln in require_str(proc.stdout, "interpret-trailers").splitlines()
+        if ln.strip()
+    ]
     for trailer in parsed:
         errors.append(
             f"commit {commit[:12]} message: unexpected commit trailer ({trailer})"
@@ -430,8 +486,10 @@ def check_history_commits(
     blob_cache: dict[str, list[tuple[int, str, str]]] = {}
 
     for commit in commits:
-        msg_out = run_git(repo, ["log", "-1", "--format=%B", commit], text=True).stdout
-        assert isinstance(msg_out, str)
+        msg_out = require_str(
+            run_git(repo, ["log", "-1", "--format=%B", commit], text=True).stdout,
+            "git log %B",
+        )
         errors.extend(check_commit_message_trailers(repo, commit, msg_out))
         for lineno, line in enumerate(msg_out.splitlines(), 1):
             for pat_name, rx in HIST_BANNED_PATTERNS:
@@ -443,16 +501,20 @@ def check_history_commits(
         if not check_blobs:
             continue
 
-        raw_tree = run_git(
-            repo, ["ls-tree", "-r", "--full-tree", "-z", commit], text=False
-        ).stdout
-        assert isinstance(raw_tree, bytes)
+        raw_tree = require_bytes(
+            run_git(
+                repo, ["ls-tree", "-r", "--full-tree", "-z", commit], text=False
+            ).stdout,
+            "ls-tree commit",
+        )
         for _mode, obj_type, oid, rel in parse_ls_tree_z(raw_tree):
             if obj_type != "blob":
                 continue
             if oid not in blob_cache:
-                blob_bytes = run_git(repo, ["cat-file", "blob", oid], text=False).stdout
-                assert isinstance(blob_bytes, bytes)
+                blob_bytes = require_bytes(
+                    run_git(repo, ["cat-file", "blob", oid], text=False).stdout,
+                    "cat-file history blob",
+                )
                 text = blob_bytes.decode("utf-8", errors="replace")
                 hits: list[tuple[int, str, str]] = []
                 for lineno, line in enumerate(text.splitlines(), 1):
@@ -468,11 +530,71 @@ def check_history_commits(
     return errors
 
 
+def check_release_tag(repo: str, ref: str) -> list[str]:
+    errors: list[str] = []
+    obj_type = require_str(
+        run_git(repo, ["cat-file", "-t", ref], text=True).stdout, "cat-file -t tag"
+    ).strip()
+    if obj_type != "tag":
+        errors.append(
+            f"publish-clone: release tag {ref} must be an annotated SSH-signed tag (got {obj_type})"
+        )
+        return errors
+
+    target_proc = run_git(
+        repo, ["rev-parse", "--verify", f"{ref}^{{commit}}"], text=True, check=False
+    )
+    if target_proc.returncode != 0:
+        errors.append(f"publish-clone: release tag {ref} does not point to a commit")
+        return errors
+    target_sha = require_str(target_proc.stdout, "rev-parse tag target").strip()
+    anc = run_git(
+        repo,
+        ["merge-base", "--is-ancestor", target_sha, "refs/heads/main"],
+        text=True,
+        check=False,
+    )
+    if anc.returncode != 0:
+        errors.append(
+            f"publish-clone: release tag {ref} target {target_sha[:12]} is not an ancestor of main"
+        )
+
+    raw_tag = require_str(
+        run_git(repo, ["cat-file", "-p", ref], text=True).stdout, "cat-file -p tag"
+    )
+    header, _, body = raw_tag.partition("\n\n")
+    tagger_lines = [ln for ln in header.splitlines() if ln.startswith("tagger ")]
+    if len(tagger_lines) != 1:
+        errors.append(f"publish-clone: release tag {ref} missing tagger header")
+    else:
+        m = TAGGER_LINE_RE.match(tagger_lines[0])
+        if not m:
+            errors.append(f"publish-clone: release tag {ref} malformed tagger header")
+        else:
+            ident, _ts, tz = m.group(1), m.group(2), m.group(3)
+            if ident != EXPECTED_IDENTITY:
+                errors.append(
+                    f"publish-clone: release tag {ref} unexpected tagger {ident!r}"
+                )
+            if tz != "+0000":
+                errors.append(
+                    f"publish-clone: release tag {ref} tagger timezone must be +0000, got {tz}"
+                )
+
+    has_ssh_begin = "-----BEGIN SSH SIGNATURE-----" in body
+    has_ssh_end = "-----END SSH SIGNATURE-----" in body
+    if not (has_ssh_begin and has_ssh_end):
+        errors.append(f"publish-clone: release tag {ref} missing SSH signature")
+    return errors
+
+
 def check_publish_clone_metadata(
     repo: str,
     *,
     allow_origin_main: bool = False,
-    waive_b2_history: bool = False,
+    allow_release_tags: bool = False,
+    require_single_root: bool = False,
+    skip_history_metadata: bool = False,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -481,8 +603,10 @@ def check_publish_clone_metadata(
     if sym.returncode != 0 or head_ref != "refs/heads/main":
         errors.append(f"publish-clone: HEAD must point to refs/heads/main, got {head_ref!r}")
 
-    refs_out = run_git(repo, ["for-each-ref", "--format=%(refname)"], text=True).stdout
-    assert isinstance(refs_out, str)
+    refs_out = require_str(
+        run_git(repo, ["for-each-ref", "--format=%(refname)"], text=True).stdout,
+        "for-each-ref",
+    )
     refs = [r.strip() for r in refs_out.splitlines() if r.strip()]
     allowed = {"refs/heads/main"}
     if allow_origin_main:
@@ -490,11 +614,16 @@ def check_publish_clone_metadata(
     if "refs/heads/main" not in refs:
         errors.append("publish-clone: missing required ref refs/heads/main")
     for ref in refs:
-        if ref not in allowed:
+        if ref in allowed:
+            continue
+        if allow_release_tags and RELEASE_TAG_RE.match(ref):
+            errors.extend(check_release_tag(repo, ref))
+        else:
             errors.append(f"publish-clone: unexpected non-main ref: {ref}")
 
-    all_commits_out = run_git(repo, ["rev-list", "--all"], text=True).stdout
-    assert isinstance(all_commits_out, str)
+    all_commits_out = require_str(
+        run_git(repo, ["rev-list", "--all"], text=True).stdout, "rev-list --all"
+    )
     all_commits = [c.strip() for c in all_commits_out.splitlines() if c.strip()]
     if not all_commits:
         errors.append("publish-clone: repository has zero commits")
@@ -502,22 +631,32 @@ def check_publish_clone_metadata(
 
     errors.extend(check_commit_tree_paths(repo, all_commits, "git --all history"))
 
-    if not waive_b2_history and len(all_commits) != 1:
+    if not skip_history_metadata and require_single_root and len(all_commits) != 1:
         errors.append(
             f"publish-clone: expected single root commit (count=1), got {len(all_commits)}"
         )
 
+    root_count = 0
     for commit in all_commits:
-        raw_obj = run_git(repo, ["cat-file", "-p", commit], text=True).stdout
-        assert isinstance(raw_obj, str)
+        raw_obj = require_str(
+            run_git(repo, ["cat-file", "-p", commit], text=True).stdout,
+            "cat-file -p commit",
+        )
         header, _, _body = raw_obj.partition("\n\n")
         header_lines = header.splitlines()
 
         parents = [ln for ln in header_lines if ln.startswith("parent ")]
-        if not waive_b2_history and parents:
-            errors.append(
-                f"publish-clone: commit {commit[:12]} is not a root commit (parents={len(parents)})"
-            )
+        if len(parents) == 0:
+            root_count += 1
+        elif not skip_history_metadata:
+            if require_single_root:
+                errors.append(
+                    f"publish-clone: commit {commit[:12]} is not a root commit (parents={len(parents)})"
+                )
+            elif len(parents) > 1:
+                errors.append(
+                    f"publish-clone: merge commit {commit[:12]} forbidden on linear main (parents={len(parents)})"
+                )
 
         author_lines = [ln for ln in header_lines if ln.startswith("author ")]
         committer_lines = [ln for ln in header_lines if ln.startswith("committer ")]
@@ -533,7 +672,7 @@ def check_publish_clone_metadata(
                     errors.append(
                         f"publish-clone: commit {commit[:12]} unexpected author {ident!r}"
                     )
-                if not waive_b2_history and tz != "+0000":
+                if not skip_history_metadata and tz != "+0000":
                     errors.append(
                         f"publish-clone: commit {commit[:12]} author timezone must be +0000, got {tz}"
                     )
@@ -552,7 +691,7 @@ def check_publish_clone_metadata(
                     errors.append(
                         f"publish-clone: commit {commit[:12]} unexpected committer {ident!r}"
                     )
-                if not waive_b2_history and tz != "+0000":
+                if not skip_history_metadata and tz != "+0000":
                     errors.append(
                         f"publish-clone: commit {commit[:12]} committer timezone must be +0000, got {tz}"
                     )
@@ -568,9 +707,14 @@ def check_publish_clone_metadata(
                 f"publish-clone: commit {commit[:12]} missing SSH signature (gpgsig)"
             )
 
+    if not skip_history_metadata and root_count != 1:
+        errors.append(
+            f"publish-clone: expected exactly 1 root commit on linear history, got {root_count}"
+        )
+
     errors.extend(
         check_history_commits(
-            repo, all_commits, check_blobs=not waive_b2_history
+            repo, all_commits, check_blobs=not skip_history_metadata
         )
     )
     return errors
@@ -584,7 +728,10 @@ def check_repo(
     check_history: bool = False,
     publish_clone: bool = False,
     allow_origin_main: bool = False,
-    waive_b2_history: bool = False,
+    allow_release_tags: bool = False,
+    require_single_root: bool = False,
+    strict_tree: bool = False,
+    skip_history_metadata: bool = False,
     no_cargo_license: bool = False,
 ) -> tuple[int, list[str], str]:
     repo = os.path.realpath(repo_arg)
@@ -606,7 +753,9 @@ def check_repo(
                 "archive",
             )
         errors: list[str] = []
-        wt_errs, _wt_hashes, file_count = check_working_tree(repo)
+        wt_errs, _wt_hashes, file_count = check_working_tree(
+            repo, strict_tree=strict_tree
+        )
         errors.extend(wt_errs)
         errors.extend(
             check_license_and_cargo(repo, require_cargo_license=not no_cargo_license)
@@ -617,33 +766,32 @@ def check_repo(
     top_proc = run_git(repo, ["rev-parse", "--show-toplevel"], text=True, check=False)
     if top_proc.returncode != 0:
         return 1, ["repository root is not a valid git worktree"], "git"
-    assert isinstance(top_proc.stdout, str)
-    if os.path.realpath(top_proc.stdout.strip()) != repo:
+    if os.path.realpath(require_str(top_proc.stdout, "rev-parse --show-toplevel").strip()) != repo:
         return 1, ["target path is not the git repository root"], "git"
 
-    shallow_out = run_git(
-        repo, ["rev-parse", "--is-shallow-repository"], text=True
-    ).stdout
-    assert isinstance(shallow_out, str)
+    shallow_out = require_str(
+        run_git(repo, ["rev-parse", "--is-shallow-repository"], text=True).stdout,
+        "rev-parse --is-shallow-repository",
+    )
     if (mode == "security-sh" or publish_clone or check_history) and shallow_out.strip() != "false":
         return 1, ["shallow git repositories are rejected"], "git"
 
     head_proc = run_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], text=True, check=False)
     if head_proc.returncode != 0:
         return 1, ["repository has no valid HEAD commit"], "git"
-    assert isinstance(head_proc.stdout, str)
-    head_sha = head_proc.stdout.strip()
+    head_sha = require_str(head_proc.stdout, "rev-parse HEAD").strip()
 
     errors = []
-    wt_errs, wt_hashes, file_count = check_working_tree(repo)
+    wt_errs, wt_hashes, file_count = check_working_tree(repo, strict_tree=strict_tree)
     errors.extend(wt_errs)
     errors.extend(
         check_license_and_cargo(repo, require_cargo_license=not no_cargo_license)
     )
-    errors.extend(check_head_tree(repo, wt_hashes))
+    errors.extend(check_head_tree(repo, wt_hashes, strict_tree=strict_tree))
 
-    head_commits_out = run_git(repo, ["rev-list", "HEAD"], text=True).stdout
-    assert isinstance(head_commits_out, str)
+    head_commits_out = require_str(
+        run_git(repo, ["rev-list", "HEAD"], text=True).stdout, "rev-list HEAD"
+    )
     head_commits = [c.strip() for c in head_commits_out.splitlines() if c.strip()]
 
     if publish_clone:
@@ -651,15 +799,18 @@ def check_repo(
             check_publish_clone_metadata(
                 repo,
                 allow_origin_main=allow_origin_main,
-                waive_b2_history=waive_b2_history,
+                allow_release_tags=allow_release_tags,
+                require_single_root=require_single_root,
+                skip_history_metadata=skip_history_metadata,
             )
         )
         summary = f"mode=publish-clone head={head_sha[:12]} files={file_count}"
         return (0 if not errors else 1), errors, summary
 
     if mode == "security-sh":
-        all_commits_out = run_git(repo, ["rev-list", "--all"], text=True).stdout
-        assert isinstance(all_commits_out, str)
+        all_commits_out = require_str(
+            run_git(repo, ["rev-list", "--all"], text=True).stdout, "rev-list --all"
+        )
         all_commits = [c.strip() for c in all_commits_out.splitlines() if c.strip()]
         errors.extend(check_commit_tree_paths(repo, all_commits, "git --all history"))
         summary = (
@@ -673,7 +824,7 @@ def check_repo(
     if check_history and not tip_only:
         errors.extend(
             check_history_commits(
-                repo, head_commits, check_blobs=not waive_b2_history
+                repo, head_commits, check_blobs=not skip_history_metadata
             )
         )
         summary = (
@@ -835,7 +986,7 @@ def run_self_test() -> int:
             )
             return 1
 
-        def assert_fails(
+        def expect_fails(
             name: str,
             repo_dir: str,
             expected_substr: str,
@@ -844,11 +995,63 @@ def run_self_test() -> int:
             rc_val, err_list, _ = check_repo(repo_dir, **kwargs)  # type: ignore[arg-type]
             joined = "\n".join(err_list)
             if rc_val == 0:
-                raise AssertionError(f"{name}: expected failure (rc=1), got rc=0")
+                raise RuntimeError(f"{name}: expected failure (rc=1), got rc=0")
             if expected_substr not in joined:
-                raise AssertionError(
+                raise RuntimeError(
                     f"{name}: expected {expected_substr!r} in errors, got:\n{joined}"
                 )
+
+        # Positive 3: Linear 2-commit signed UTC repo passes publish-clone & strict-tree.
+        linear_repo = os.path.join(td, "linear")
+        _init_sample_repo(linear_repo, key_pub, signed=True, tz="+0000")
+        with open(os.path.join(linear_repo, "src", "extra.rs"), "wb") as fh:
+            fh.write(b"// Follow-up linear commit.\npub fn v2() -> bool { true }\n")
+        run_git(linear_repo, ["add", "-A"])
+        lin_env = {
+            "GIT_AUTHOR_NAME": "pb-commits-it",
+            "GIT_AUTHOR_EMAIL": "288492227+pb-commits-it@users.noreply.github.com",
+            "GIT_COMMITTER_NAME": "pb-commits-it",
+            "GIT_COMMITTER_EMAIL": "288492227+pb-commits-it@users.noreply.github.com",
+            "GIT_AUTHOR_DATE": "1798500100 +0000",
+            "GIT_COMMITTER_DATE": "1798500100 +0000",
+        }
+        run_git(linear_repo, ["commit", "-q", "-S", "-m", "Add second linear commit"], extra_env=lin_env)
+        rc, errs, _ = check_repo(linear_repo, publish_clone=True, strict_tree=True)
+        if rc != 0 or errs:
+            sys.stderr.write(
+                f"FAIL: hygiene.py --self-test: positive-linear unexpectedly failed: {errs}\n"
+            )
+            return 1
+        expect_fails(
+            "fault-12-require-single-root",
+            linear_repo,
+            "expected single root commit",
+            publish_clone=True,
+            require_single_root=True,
+        )
+
+        # Positive 4: SSH-signed annotated UTC release tag passes --allow-release-tags (and fails without it).
+        tag_repo = os.path.join(td, "signed-tag")
+        shutil.copytree(linear_repo, tag_repo)
+        run_git(
+            tag_repo,
+            ["tag", "-s", "v0.2.0", "-m", "Release v0.2.0", "HEAD"],
+            extra_env=lin_env,
+        )
+        rc, errs, _ = check_repo(
+            tag_repo, publish_clone=True, allow_release_tags=True, strict_tree=True
+        )
+        if rc != 0 or errs:
+            sys.stderr.write(
+                f"FAIL: hygiene.py --self-test: positive-signed-tag unexpectedly failed: {errs}\n"
+            )
+            return 1
+        expect_fails(
+            "fault-13-tag-without-opt-in",
+            tag_repo,
+            "refs/tags/v0.2.0",
+            publish_clone=True,
+        )
 
         # Fault 1: .github/workflows/ci.yml
         f1 = os.path.join(td, "fault-github")
@@ -857,7 +1060,7 @@ def run_self_test() -> int:
             key_pub,
             extra_files={".github/workflows/ci.yml": b"name: ci\n"},
         )
-        assert_fails("fault-1-github", f1, ".github", mode="security-sh")
+        expect_fails("fault-1-github", f1, ".github", mode="security-sh")
 
         # Fault 2: internal docs path constructed without literal string
         f2 = os.path.join(td, "fault-internal-docs")
@@ -867,22 +1070,29 @@ def run_self_test() -> int:
             key_pub,
             extra_files={internal_report: b"# report\n"},
         )
-        assert_fails(
+        expect_fails(
             "fault-2-internal-docs", f2, FORBIDDEN_INTERNAL_DIR, mode="security-sh"
         )
 
-        # Fault 3: extra branch refs/heads/job/test + tag v0.1.0
+        # Fault 3: extra branch refs/heads/job/test + lightweight tag v0.1.0
         f3 = os.path.join(td, "fault-refs")
         _init_sample_repo(f3, key_pub)
         run_git(f3, ["branch", "job/test"])
         run_git(f3, ["tag", "v0.1.0"])
-        assert_fails("fault-3-job-ref", f3, "refs/heads/job/test", publish_clone=True)
-        assert_fails("fault-3-tag-ref", f3, "refs/tags/v0.1.0", publish_clone=True)
+        expect_fails("fault-3-job-ref", f3, "refs/heads/job/test", publish_clone=True)
+        expect_fails("fault-3-tag-ref", f3, "refs/tags/v0.1.0", publish_clone=True)
+        expect_fails(
+            "fault-14-lightweight-tag",
+            f3,
+            "annotated SSH-signed tag",
+            publish_clone=True,
+            allow_release_tags=True,
+        )
 
         # Fault 4: missing LICENSE
         f4 = os.path.join(td, "fault-no-license")
         _init_sample_repo(f4, key_pub, include_license=False)
-        assert_fails("fault-4-license", f4, "missing top-level MIT LICENSE", tip_only=True)
+        expect_fails("fault-4-license", f4, "missing top-level MIT LICENSE", tip_only=True)
 
         # Fault 5: Cargo.toml missing license = "MIT"
         f5 = os.path.join(td, "fault-cargo-license")
@@ -893,7 +1103,7 @@ def run_self_test() -> int:
             'edition = "2021"\n'
         )
         _init_sample_repo(f5, key_pub, cargo_text=no_lic_cargo)
-        assert_fails(
+        expect_fails(
             "fault-5-cargo-license",
             f5,
             "expected [package].license == 'MIT'",
@@ -904,7 +1114,7 @@ def run_self_test() -> int:
         f6 = os.path.join(td, "fault-labels")
         bad_comment = (
             "// "
-            + "".join(("Binding ", "F1"))
+            + "".join(("Binding ", chr(70), "1"))
             + " per "
             + "".join(("acceptance-", "matrix.md"))
             + "\n"
@@ -914,8 +1124,8 @@ def run_self_test() -> int:
             key_pub,
             extra_files={"src/note.rs": bad_comment},
         )
-        assert_fails("fault-6-tip-label", f6, "binding-label", tip_only=True)
-        assert_fails("fault-6-hist-label", f6, "internal-doc-ref", check_history=True)
+        expect_fails("fault-6-tip-label", f6, "binding-label", tip_only=True)
+        expect_fails("fault-6-hist-label", f6, "internal-doc-ref", check_history=True)
 
         # Fault 7: unexpected commit attribution trailer
         f7 = os.path.join(td, "fault-trailer")
@@ -925,7 +1135,7 @@ def run_self_test() -> int:
             + "Example <example@example.com>"
         )
         _init_sample_repo(f7, key_pub, commit_msg=bad_msg)
-        assert_fails("fault-7-trailer", f7, "trailer", check_history=True)
+        expect_fails("fault-7-trailer", f7, "trailer", check_history=True)
 
         # Fault 8: non-ASCII em dash byte (U+2014)
         f8 = os.path.join(td, "fault-non-ascii")
@@ -934,22 +1144,22 @@ def run_self_test() -> int:
             key_pub,
             extra_files={"src/dash.rs": "// case \u2014 test\n".encode("utf-8")},
         )
-        assert_fails("fault-8-non-ascii", f8, "non-ASCII byte 0xE2", tip_only=True)
+        expect_fails("fault-8-non-ascii", f8, "non-ASCII byte 0xE2", tip_only=True)
 
         # Fault 9: unsigned commit fails publish-clone
         f9 = os.path.join(td, "fault-unsigned")
         _init_sample_repo(f9, key_pub, signed=False, tz="+0000")
-        assert_fails("fault-9-unsigned", f9, "missing SSH signature", publish_clone=True)
+        expect_fails("fault-9-unsigned", f9, "missing SSH signature", publish_clone=True)
 
         # Fault 10: non-UTC timezone fails publish-clone
         f10 = os.path.join(td, "fault-tz")
         _init_sample_repo(f10, key_pub, signed=True, tz="-0600")
-        assert_fails("fault-10-tz", f10, "timezone must be +0000", publish_clone=True)
+        expect_fails("fault-10-tz", f10, "timezone must be +0000", publish_clone=True)
 
         # Fault 11: .git-less archive with non-ASCII fails tip; archive rejects publish-clone
         f11 = os.path.join(td, "fault-archive")
         shutil.copytree(clean_archive, f11)
-        assert_fails(
+        expect_fails(
             "fault-11-archive-publish",
             f11,
             "git repository (.git) is required",
@@ -957,9 +1167,45 @@ def run_self_test() -> int:
         )
         with open(os.path.join(f11, "src", "lib.rs"), "wb") as fh:
             fh.write("// bad \u2014 byte\n".encode("utf-8"))
-        assert_fails("fault-11-archive-ascii", f11, "non-ASCII byte 0xE2", tip_only=True)
+        expect_fails("fault-11-archive-ascii", f11, "non-ASCII byte 0xE2", tip_only=True)
 
-    print("PASS: hygiene.py --self-test positive=2 negative=11 spotless=true")
+        # Fault 15: merge commit fails linear publish-clone
+        f_merge = os.path.join(td, "fault-merge")
+        _init_sample_repo(f_merge, key_pub, signed=True, tz="+0000")
+        run_git(f_merge, ["checkout", "-q", "-b", "side"])
+        with open(os.path.join(f_merge, "src", "side.rs"), "wb") as fh:
+            fh.write(b"pub fn side() -> bool { true }\n")
+        run_git(f_merge, ["add", "-A"])
+        run_git(f_merge, ["commit", "-q", "-S", "-m", "Side commit"], extra_env=lin_env)
+        run_git(f_merge, ["checkout", "-q", "main"])
+        with open(os.path.join(f_merge, "src", "main2.rs"), "wb") as fh:
+            fh.write(b"pub fn main2() -> bool { true }\n")
+        run_git(f_merge, ["add", "-A"])
+        run_git(f_merge, ["commit", "-q", "-S", "-m", "Main commit"], extra_env=lin_env)
+        run_git(
+            f_merge,
+            ["merge", "-q", "--no-ff", "-S", "-m", "Merge side", "side"],
+            extra_env=lin_env,
+        )
+        run_git(f_merge, ["branch", "-D", "side"])
+        expect_fails("fault-15-merge-commit", f_merge, "merge commit", publish_clone=True)
+
+        # Fault 16: unexpected top-level file fails --strict-tree
+        f_strict = os.path.join(td, "fault-strict-tree")
+        _init_sample_repo(
+            f_strict,
+            key_pub,
+            extra_files={"notes.txt": b"stray top-level file\n"},
+        )
+        expect_fails(
+            "fault-16-strict-tree",
+            f_strict,
+            "unexpected top-level entry",
+            tip_only=True,
+            strict_tree=True,
+        )
+
+    print("PASS: hygiene.py --self-test positive=4 negative=16 spotless=true")
     return 0
 
 
@@ -991,7 +1237,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--publish-clone",
         action="store_true",
-        help="Enforce strict single-ref main publish-clone rules and commit metadata.",
+        help="Enforce forward-only merge-free linear main publish-clone rules and commit metadata.",
     )
     parser.add_argument(
         "--allow-origin-main",
@@ -999,9 +1245,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="With --publish-clone, allow refs/remotes/origin/main and origin/HEAD.",
     )
     parser.add_argument(
-        "--waive-b2-history",
+        "--allow-release-tags",
         action="store_true",
-        help="Waive single-root-commit, UTC offset, and historical blob checks.",
+        help="With --publish-clone, allow SSH-signed annotated refs/tags/vX.Y.Z on main ancestors.",
+    )
+    parser.add_argument(
+        "--require-single-root",
+        action="store_true",
+        help="With --publish-clone, require exactly one root commit total.",
+    )
+    parser.add_argument(
+        "--strict-tree",
+        action="store_true",
+        help="Enforce strict top-level file/directory allowlist (or set BT_AUDIT_STRICT_TREE=1).",
+    )
+    parser.add_argument(
+        "--skip-history-metadata",
+        action="store_true",
+        help="Skip linear-parent, UTC offset, and historical blob checks.",
     )
     parser.add_argument(
         "--no-cargo-license",
@@ -1025,6 +1286,7 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"FAIL: hygiene.py --self-test: {exc}\n")
             return 1
 
+    strict_tree = args.strict_tree or (os.environ.get("BT_AUDIT_STRICT_TREE") == "1")
     rc, errors, summary = check_repo(
         args.repo,
         mode=args.mode,
@@ -1032,7 +1294,10 @@ def main(argv: list[str]) -> int:
         check_history=args.check_history,
         publish_clone=args.publish_clone,
         allow_origin_main=args.allow_origin_main,
-        waive_b2_history=args.waive_b2_history,
+        allow_release_tags=args.allow_release_tags,
+        require_single_root=args.require_single_root,
+        strict_tree=strict_tree,
+        skip_history_metadata=args.skip_history_metadata,
         no_cargo_license=args.no_cargo_license,
     )
     if rc != 0:

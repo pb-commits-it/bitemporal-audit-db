@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .box { fill: #ffffff; stroke: #334155; stroke-width: 1.6; }
+      .accent { fill: #eff6ff; stroke: #1d4ed8; stroke-width: 1.8; }
+      .store { fill: #f0fdf4; stroke: #15803d; stroke-width: 1.8; }
+      .sql { fill: #fefce8; stroke: #a16207; stroke-width: 1.8; }
+      .arrow { stroke: #475569; stroke-width: 1.8; fill: none; }
+      .title { font-family: monospace; font-size: 18px; font-weight: bold; fill: #0f172a; }
+      .sub { font-family: monospace; font-size: 12px; fill: #475569; }
+      .hdr { font-family: monospace; font-size: 13px; font-weight: bold; fill: #0f172a; }
+      .txt { font-family: monospace; font-size: 11px; fill: #334155; }
+    </style>
+  </defs>
+  <rect class="bg" x="0" y="0" width="960" height="540" rx="8"/>
+  <text class="title" x="32" y="38">bt-audit v0.2.0: Module, Storage &amp; Verification Architecture</text>
+  <text class="sub" x="32" y="58">#![forbid(unsafe_code)] | Rust MSRV 1.89.0 | Dynamic system libsqlite3.so.0 (&gt;= 3.37.0) | Zero bundled SQLite</text>
+
+  <!-- Layer 1: CLI Entrypoint & Domain -->
+  <rect class="accent" x="28" y="80" width="904" height="74" rx="6"/>
+  <text class="hdr" x="44" y="104">src/main.rs &amp; src/domain.rs -- Strict Positional CLI Envelope &amp; Interval Algebra</text>
+  <text class="txt" x="44" y="124">14 verbs: init, put, get, history, coalesce, fk-check, put-fk, journal, verify-chain, diff, query, export, import, compact</text>
+  <text class="txt" x="44" y="142">1..=64 visible ASCII args | checked_event_index | plan_patch | coalesce_segments | check_temporal_fk | verify_replay_derivation</text>
+
+  <!-- Vertical connectors -->
+  <line class="arrow" x1="165" y1="154" x2="165" y2="180"/>
+  <line class="arrow" x1="480" y1="154" x2="480" y2="180"/>
+  <line class="arrow" x1="795" y1="154" x2="795" y2="180"/>
+
+  <!-- Layer 2: Three core v0.2 modules -->
+  <rect class="box" x="28" y="180" width="286" height="122" rx="6"/>
+  <text class="hdr" x="44" y="204">src/hash.rs</text>
+  <text class="txt" x="44" y="224">Pure-Rust FIPS 180-4 SHA-256</text>
+  <text class="txt" x="44" y="242">BT-AUDIT-CHAIN-V2 length-prefixed</text>
+  <text class="txt" x="44" y="260">Backdate / correction classifier</text>
+  <text class="txt" x="44" y="278">Constant-time ct_eq_hex64 &amp;</text>
+  <text class="txt" x="44" y="294">prefix-anchor verify-chain</text>
+
+  <rect class="box" x="337" y="180" width="286" height="122" rx="6"/>
+  <text class="hdr" x="353" y="204">src/query.rs</text>
+  <text class="txt" x="353" y="224">Sweep-line timeline diff engine</text>
+  <text class="txt" x="353" y="242">12 static &amp;'static str SQL templates</text>
+  <text class="txt" x="353" y="260">100% bound parameters (no format!)</text>
+  <text class="txt" x="353" y="278">sqlite_autoindex_segments_1 scan</text>
+  <text class="txt" x="353" y="294">text, plan (EQP), JSON query/v2</text>
+
+  <rect class="box" x="646" y="180" width="286" height="122" rx="6"/>
+  <text class="hdr" x="662" y="204">src/snapshot.rs</text>
+  <text class="txt" x="662" y="224">Canonical BT-AUDIT-SNAP 2 codec</text>
+  <text class="txt" x="662" y="242">Strict canonical base-10 ints</text>
+  <text class="txt" x="662" y="260">Out-of-band --expect-sha256 pin</text>
+  <text class="txt" x="662" y="278">Database-wide v2 FK invariant</text>
+  <text class="txt" x="662" y="294">Compact post-flight BUSY/STATE</text>
+
+  <!-- Connectors to store.rs -->
+  <line class="arrow" x1="165" y1="302" x2="165" y2="328"/>
+  <line class="arrow" x1="480" y1="302" x2="480" y2="328"/>
+  <line class="arrow" x1="795" y1="302" x2="795" y2="328"/>
+
+  <!-- Layer 3: src/store.rs -->
+  <rect class="store" x="28" y="328" width="904" height="82" rx="6"/>
+  <text class="hdr" x="44" y="352">src/store.rs -- Local Sole-Writer Policy, Atomic File I/O &amp; In-Place VACUUM</text>
+  <text class="txt" x="44" y="372">lstat single-link (nlink==1) | O_CREAT|O_EXCL|O_NOFOLLOW 0600 | O_NONBLOCK bounded snap read | stale-sidecar guard</text>
+  <text class="txt" x="44" y="392">hard_link + unlink + fsync_parent_dir | DELETE journal, synchronous=FULL, trusted_schema=OFF, defensive=ON, busy_timeout=0</text>
+
+  <!-- Connector to SQLite schemas -->
+  <line class="arrow" x1="255" y1="410" x2="255" y2="434"/>
+  <line class="arrow" x1="705" y1="410" x2="705" y2="434"/>
+
+  <!-- Layer 4: v1.sql + v2.sql -->
+  <rect class="sql" x="28" y="434" width="440" height="84" rx="6"/>
+  <text class="hdr" x="44" y="458">src/v1.sql (user_version = 1, frozen)</text>
+  <text class="txt" x="44" y="478">STRICT tables: events, segments (4 autoindexes)</text>
+  <text class="txt" x="44" y="496">4 immutability triggers | app_id = 0x42544131 | 16 MiB cap</text>
+
+  <rect class="sql" x="492" y="434" width="440" height="84" rx="6"/>
+  <text class="hdr" x="508" y="458">src/v2.sql (additive user_version = 2 on first put-fk)</text>
+  <text class="txt" x="508" y="478">STRICT tables: temporal_fks, event_fks (2 autoindexes)</text>
+  <text class="txt" x="508" y="496">4 immutability triggers | atomic BEGIN IMMEDIATE upgrade</text>
+</svg>

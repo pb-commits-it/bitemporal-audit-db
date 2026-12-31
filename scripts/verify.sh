@@ -6,6 +6,7 @@ export LC_ALL=C
 export LANG=C
 export TZ=UTC
 export CARGO_NET_OFFLINE=true
+export RUSTUP_AUTO_INSTALL=0
 export PYTHONDONTWRITEBYTECODE=1
 export GIT_ALLOW_PROTOCOL=''
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
@@ -45,7 +46,7 @@ done
 
 cargo fmt --version >/dev/null 2>&1 || die "cargo fmt is required on PATH"
 cargo clippy --version >/dev/null 2>&1 || die "cargo clippy is required on PATH"
-python3 -B -c 'import sqlite3, sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3, 37, 0) else 1)' \
+python3 -I -B -c 'import sqlite3, sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3, 37, 0) else 1)' \
   || die "Python sqlite3 runtime version must be >= 3.37.0"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -111,7 +112,7 @@ if is_inside_dir "$CARGO_TARGET_DIR" "$REPO_ROOT"; then
 fi
 
 snapshot_tree() {
-  python3 -B - "$REPO_ROOT" <<'PY'
+  python3 -I -B - "$REPO_ROOT" <<'PY'
 import hashlib, os, sys
 root = sys.argv[1]
 entries = []
@@ -120,6 +121,8 @@ for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
     filenames.sort()
     if dirpath == root and ".git" in dirnames:
         dirnames.remove(".git")
+    if dirpath == root and ".git" in filenames:
+        filenames.remove(".git")
     for d in dirnames:
         full = os.path.join(dirpath, d)
         rel = os.path.relpath(full, root).replace(os.sep, "/")
@@ -187,7 +190,7 @@ CANON_LIB_SO="$(readlink -f "$LIB_LINK")"
 export SQLITE3_INCLUDE_DIR SQLITE3_LIB_DIR PKG_CONFIG_LIBDIR PKG_CONFIG_PATH LIBSQLITE3_SYS_USE_PKG_CONFIG
 
 # Mandatory live SQLite prefix consistency checks.
-HEADER_INFO="$(python3 -B - "$CANON_HEADER" <<'PY'
+HEADER_INFO="$(python3 -I -B - "$CANON_HEADER" <<'PY'
 import re, sys
 text = open(sys.argv[1], "r", encoding="utf-8", errors="strict").read()
 m_ver = re.search(r'^#define\s+SQLITE_VERSION\s+"([^"]+)"', text, re.MULTILINE)
@@ -281,8 +284,14 @@ EXPECTED_FIXTURE_SHA256="3a0c5a3493d3519b1c332983067e615c90d53f75d3cd9b160990e8b
 [ "$PRE_FIXTURE_SHA256" = "$EXPECTED_FIXTURE_SHA256" ] \
   || die "tests/fixtures.json SHA-256 mismatch: got $PRE_FIXTURE_SHA256"
 
-# Offline locked clippy lint.
+# Offline formatting, locked clippy lint, and unit/fuzz test suite.
+(cd "$REPO_ROOT" && cargo fmt -- --check)
 (cd "$REPO_ROOT" && cargo clippy --offline --locked --all-targets -- -D warnings)
+
+TEST_TMP="$WORKDIR/test-tmp"
+mkdir -p "$TEST_TMP"
+chmod 0700 "$TEST_TMP"
+(cd "$REPO_ROOT" && TMPDIR="$TEST_TMP" cargo test --offline --locked)
 
 # Offline locked release build.
 (cd "$REPO_ROOT" && cargo build --offline --locked --release --bin bt-audit)
@@ -292,7 +301,7 @@ BIN="$CARGO_TARGET_DIR/release/bt-audit"
 # Dynamic link proof (ldd) & zero-bundled-SQLite check (nm).
 env -u LD_LIBRARY_PATH ldd "$BIN" >"$WORKDIR/ldd.txt"
 
-LIB_PATH="$(python3 -B - "$WORKDIR/ldd.txt" <<'PY'
+LIB_PATH="$(python3 -I -B - "$WORKDIR/ldd.txt" <<'PY'
 import re, sys
 lines = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().splitlines()
 for line in lines:
@@ -328,7 +337,7 @@ if [ "${SQLITE3_RUNTIME_SHA256+x}" = "x" ]; then
     || die "ldd resolved libsqlite3 SHA-256 mismatch"
 fi
 
-RUNTIME_SQLITE_INFO="$(python3 -B - "$RESOLVED_SO" <<'PY'
+RUNTIME_SQLITE_INFO="$(python3 -I -B - "$RESOLVED_SO" <<'PY'
 import ctypes, re, sys
 
 so_path = sys.argv[1]
@@ -366,7 +375,7 @@ IFS=$'\t' read -r RUNTIME_SQLITE_VERSION RUNTIME_SQLITE_VERSION_NUM <<< "$RUNTIM
 nm --defined-only "$BIN" >"$WORKDIR/nm-defined.txt"
 nm -u "$BIN" >"$WORKDIR/nm-undef.txt"
 
-NM_COUNTS="$(python3 -B - "$WORKDIR/nm-defined.txt" "$WORKDIR/nm-undef.txt" <<'PY'
+NM_COUNTS="$(python3 -I -B - "$WORKDIR/nm-defined.txt" "$WORKDIR/nm-undef.txt" <<'PY'
 import re, sys
 def_lines = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().splitlines()
 und_lines = open(sys.argv[2], "r", encoding="utf-8", errors="replace").read().splitlines()
@@ -390,11 +399,11 @@ for run in 1 2; do
   mkdir -p "$RUN_TMP"
   chmod 0700 "$RUN_TMP"
   env -u LD_LIBRARY_PATH TMPDIR="$RUN_TMP" PYTHONDONTWRITEBYTECODE=1 \
-    python3 -B "$REPO_ROOT/tests/accept.py" --bin "$BIN" \
+    python3 -I -B "$REPO_ROOT/tests/accept.py" --bin "$BIN" \
       --fixture "$REPO_ROOT/tests/fixtures.json" --case all \
       --transcript-out "$WORKDIR/transcript-$run.jsonl" >"$WORKDIR/summary-$run.json"
 
-  python3 -B - "$WORKDIR/summary-$run.json" "$WORKDIR/transcript-$run.jsonl" "$EXPECTED_FIXTURE_SHA256" <<'PY'
+  python3 -I -B - "$WORKDIR/summary-$run.json" "$WORKDIR/transcript-$run.jsonl" "$EXPECTED_FIXTURE_SHA256" <<'PY'
 import hashlib, json, sys
 
 summary_path, transcript_path, expected_fixture_sha = sys.argv[1:4]
@@ -456,16 +465,81 @@ cmp -s "$WORKDIR/transcript-1.jsonl" "$WORKDIR/transcript-2.jsonl" \
 
 TRANSCRIPT_SHA256="$(sha256_file "$WORKDIR/transcript-1.jsonl")"
 
+# Two clean tests/accept_v2.py --suite all runs with byte-identical transcripts.
+for run in 1 2; do
+  V2_TMP="$WORKDIR/v2-$run-tmp"
+  mkdir -p "$V2_TMP"
+  chmod 0700 "$V2_TMP"
+  env -u LD_LIBRARY_PATH TMPDIR="$V2_TMP" PYTHONDONTWRITEBYTECODE=1 \
+    python3 -I -B "$REPO_ROOT/tests/accept_v2.py" --bin "$BIN" --suite all \
+      --transcript-out "$WORKDIR/v2-transcript-$run.jsonl" >"$WORKDIR/v2-summary-$run.json"
+  python3 -I -B - "$WORKDIR/v2-summary-$run.json" "$WORKDIR/v2-transcript-$run.jsonl" <<'PY'
+import hashlib, json, sys
+s = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+raw = open(sys.argv[2], "rb").read()
+if s.get("status") != "PASS":
+    sys.stderr.write(f"accept_v2 unexpected status: {s.get('status')!r}\n")
+    sys.exit(1)
+if hashlib.sha256(raw).hexdigest() != s.get("transcript_sha256"):
+    sys.stderr.write("accept_v2 transcript sha256 mismatch\n")
+    sys.exit(1)
+PY
+done
+cmp -s "$WORKDIR/v2-transcript-1.jsonl" "$WORKDIR/v2-transcript-2.jsonl" \
+  || die "v2-transcript-1.jsonl and v2-transcript-2.jsonl are not byte-identical"
+V2_SHA256="$(sha256_file "$WORKDIR/v2-transcript-1.jsonl")"
+
+# Two clean tests/fuzz_cli.py runs with byte-identical transcripts.
+for run in 1 2; do
+  FZ_TMP="$WORKDIR/fuzz-$run-tmp"
+  mkdir -p "$FZ_TMP"
+  chmod 0700 "$FZ_TMP"
+  env -u LD_LIBRARY_PATH TMPDIR="$FZ_TMP" PYTHONDONTWRITEBYTECODE=1 \
+    python3 -I -B "$REPO_ROOT/tests/fuzz_cli.py" --bin "$BIN" --seed 20261230 --campaigns 24 \
+      --transcript-out "$WORKDIR/fuzz-transcript-$run.jsonl" >"$WORKDIR/fuzz-summary-$run.json"
+  python3 -I -B - "$WORKDIR/fuzz-summary-$run.json" "$WORKDIR/fuzz-transcript-$run.jsonl" <<'PY'
+import hashlib, json, sys
+s = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+raw = open(sys.argv[2], "rb").read()
+if s.get("status") != "PASS":
+    sys.stderr.write(f"fuzz_cli unexpected status: {s.get('status')!r}\n")
+    sys.exit(1)
+if hashlib.sha256(raw).hexdigest() != s.get("transcript_sha256"):
+    sys.stderr.write("fuzz_cli transcript sha256 mismatch\n")
+    sys.exit(1)
+PY
+done
+cmp -s "$WORKDIR/fuzz-transcript-1.jsonl" "$WORKDIR/fuzz-transcript-2.jsonl" \
+  || die "fuzz-transcript-1.jsonl and fuzz-transcript-2.jsonl are not byte-identical"
+FUZZ_SHA256="$(sha256_file "$WORKDIR/fuzz-transcript-1.jsonl")"
+
+# Offline CPU-only latency benchmark (reports JSON without enforcing flaky default wall-clock ceilings).
+BENCH_TMP="$WORKDIR/bench-tmp"
+mkdir -p "$BENCH_TMP"
+chmod 0700 "$BENCH_TMP"
+env -u LD_LIBRARY_PATH TMPDIR="$BENCH_TMP" PYTHONDONTWRITEBYTECODE=1 \
+  python3 -I -B "$REPO_ROOT/tests/bench.py" --bin "$BIN" --iters 15 \
+    --out "$WORKDIR/bench.json" >/dev/null
+python3 -I -B - "$WORKDIR/bench.json" <<'PY'
+import json, sys
+b = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+if b.get("status") != "PASS" or not b.get("eqp_index_verified"):
+    sys.stderr.write(f"bench.py failed verification: {b!r}\n")
+    sys.exit(1)
+PY
+
 # Spotless clone post-check.
 [ ! -e "$REPO_ROOT/target" ] && [ ! -L "$REPO_ROOT/target" ] \
   || die "target/ was created inside repository"
 
-python3 -B - "$REPO_ROOT" <<'PY'
+python3 -I -B - "$REPO_ROOT" <<'PY'
 import os, sys
 root = sys.argv[1]
 for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
     if dirpath == root and ".git" in dirnames:
         dirnames.remove(".git")
+    if dirpath == root and ".git" in filenames:
+        filenames.remove(".git")
     for d in dirnames:
         if d == "__pycache__":
             sys.stderr.write(f"found __pycache__ in repo: {os.path.join(dirpath, d)}\n")
@@ -496,5 +570,5 @@ POST_FIXTURE_SHA256="$(sha256_file "$REPO_ROOT/tests/fixtures.json")"
 [ "$POST_LOCK_SHA256" = "$PRE_LOCK_SHA256" ] || die "Cargo.lock changed during verification"
 [ "$POST_FIXTURE_SHA256" = "$PRE_FIXTURE_SHA256" ] || die "tests/fixtures.json changed during verification"
 
-printf 'PASS: verify.sh head=%s sqlite_header=%s sqlite_runtime=%s runtime_sha256=%s nm_defined=%s nm_undef=%s runs=2x10566 transcript_sha256=%s spotless=true\n' \
-  "$HEAD_LABEL" "$HEADER_VERSION" "$RUNTIME_SQLITE_VERSION" "${RESOLVED_SO_SHA256:0:12}" "$DEFINED_SQLITE" "$UNDEF_SQLITE" "${TRANSCRIPT_SHA256:0:12}"
+printf 'PASS: verify.sh head=%s sqlite_header=%s sqlite_runtime=%s runtime_sha256=%s nm_defined=%s nm_undef=%s runs=2x10566 v1_sha256=%s v2_sha256=%s fuzz_sha256=%s bench=ok spotless=true\n' \
+  "$HEAD_LABEL" "$HEADER_VERSION" "$RUNTIME_SQLITE_VERSION" "${RESOLVED_SO_SHA256:0:12}" "$DEFINED_SQLITE" "$UNDEF_SQLITE" "${TRANSCRIPT_SHA256:0:12}" "${V2_SHA256:0:12}" "${FUZZ_SHA256:0:12}"

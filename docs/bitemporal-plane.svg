@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .axis { stroke: #334155; stroke-width: 2; }
+      .grid { stroke: #e2e8f0; stroke-width: 1; stroke-dasharray: 4 4; }
+      .title { font-family: monospace; font-size: 18px; font-weight: bold; fill: #0f172a; }
+      .sub { font-family: monospace; font-size: 12px; fill: #475569; }
+      .lbl { font-family: monospace; font-size: 12px; font-weight: bold; fill: #1e293b; }
+      .small { font-family: monospace; font-size: 11px; fill: #334155; }
+      .seg-blue { fill: #dbeafe; stroke: #2563eb; stroke-width: 2; }
+      .seg-red { fill: #fee2e2; stroke: #dc2626; stroke-width: 2; }
+      .seg-green { fill: #dcfce7; stroke: #16a34a; stroke-width: 2; }
+      .seg-hole { fill: #f1f5f9; stroke: #64748b; stroke-width: 2; stroke-dasharray: 6 3; }
+      .seg-parent { fill: #fef9c3; stroke: #ca8a04; stroke-width: 2; }
+      .closed { opacity: 0.55; }
+    </style>
+  </defs>
+  <rect class="bg" x="0" y="0" width="960" height="540" rx="8"/>
+  <text class="title" x="32" y="38">bt-audit v0.2.0: 2D Bitemporal Plane (Valid Time x Transaction Time)</text>
+  <text class="sub" x="32" y="58">Half-open civil-day intervals [lo, hi), append-only supersession, HOLE vs ABSENT, coalescing, diff, and preventive FK</text>
+
+  <!-- Main bitemporal plane card -->
+  <rect class="card" x="28" y="76" width="600" height="316" rx="6"/>
+  <text class="lbl" x="44" y="100">Tenant a, Key x: Supersession &amp; Retroactive Split</text>
+
+  <!-- Vertical valid-time grid -->
+  <line class="grid" x1="120" y1="115" x2="120" y2="352"/>
+  <line class="grid" x1="220" y1="115" x2="220" y2="352"/>
+  <line class="grid" x1="320" y1="115" x2="320" y2="352"/>
+  <line class="grid" x1="420" y1="115" x2="420" y2="352"/>
+  <line class="grid" x1="520" y1="115" x2="520" y2="352"/>
+
+  <!-- Axes -->
+  <line class="axis" x1="90" y1="352" x2="606" y2="352"/>
+  <line class="axis" x1="90" y1="115" x2="90" y2="352"/>
+  <text class="small" x="102" y="370">03-10</text>
+  <text class="small" x="202" y="370">03-14</text>
+  <text class="small" x="302" y="370">03-18</text>
+  <text class="small" x="402" y="370">04-01</text>
+  <text class="small" x="502" y="370">04-05</text>
+  <text class="small" x="576" y="370">inf</text>
+  <text class="lbl" x="290" y="386">Valid Time [lo, hi)</text>
+
+  <!-- Cut labels -->
+  <text class="small" x="42" y="330">cut 1</text>
+  <text class="small" x="42" y="274">cut 2</text>
+  <text class="small" x="42" y="218">cut 3</text>
+  <text class="small" x="42" y="162">cut 4</text>
+
+  <!-- Cut 1: R 1 3 BLUE [03-10, 04-01) -->
+  <rect class="seg-blue closed" x="120" y="308" width="300" height="32" rx="4"/>
+  <text class="small" x="180" y="328">R 1 3 BLUE [03-10, 04-01) orig=1</text>
+
+  <!-- Cut 2: R 2 inf GREEN [04-01, inf) -->
+  <rect class="seg-green" x="420" y="252" width="176" height="32" rx="4"/>
+  <text class="small" x="434" y="272">R 2 inf GREEN [04-01, inf)</text>
+
+  <!-- Cut 3: Retroactive RED split -->
+  <rect class="seg-blue" x="120" y="196" width="100" height="32" rx="4"/>
+  <text class="small" x="128" y="216">BLUE o=1</text>
+  <rect class="seg-red closed" x="220" y="196" width="100" height="32" rx="4"/>
+  <text class="small" x="232" y="216">RED o=3</text>
+  <rect class="seg-blue closed" x="320" y="196" width="100" height="32" rx="4"/>
+  <text class="small" x="330" y="216">BLUE o=1</text>
+
+  <!-- Cut 4: Explicit HOLE assertion (distinct from ABSENT) -->
+  <rect class="seg-red" x="220" y="140" width="50" height="32" rx="4"/>
+  <text class="small" x="226" y="160">RED</text>
+  <rect class="seg-hole" x="270" y="140" width="100" height="32" rx="4"/>
+  <text class="small" x="282" y="160">HOLE o=4</text>
+  <rect class="seg-blue" x="370" y="140" width="50" height="32" rx="4"/>
+  <text class="small" x="374" y="160">BLUE</text>
+
+  <!-- Right panel: Coalesce vs Diff & Preventive FK -->
+  <rect class="card" x="646" y="76" width="286" height="150" rx="6"/>
+  <text class="lbl" x="662" y="100">Coalesce vs Diff Equivalence</text>
+  <text class="small" x="662" y="122">coalesce: merges touching spans</text>
+  <text class="small" x="662" y="138">with equal tag (min..max origin)</text>
+  <text class="small" x="662" y="162">diff(cut_a, cut_b): compares full</text>
+  <text class="small" x="662" y="178">(tag, origin) provenance per day</text>
+  <text class="small" x="662" y="202">ABSENT != HOLE:o (no retraction)</text>
+
+  <rect class="card" x="646" y="242" width="286" height="150" rx="6"/>
+  <text class="lbl" x="662" y="266">Preventive Temporal FK (v2)</text>
+  <rect class="seg-parent" x="662" y="280" width="252" height="24" rx="3"/>
+  <text class="small" x="674" y="296">parent p: [03-01, 04-01) PLAN</text>
+  <rect class="seg-blue" x="702" y="312" width="160" height="24" rx="3"/>
+  <text class="small" x="714" y="328">child c: [03-10, 03-22) SUB</text>
+  <text class="small" x="662" y="358">child active &lt;= parent active</text>
+  <text class="small" x="662" y="376">parent HOLE while child live: REFINT</text>
+
+  <!-- Bottom summary bar -->
+  <rect class="card" x="28" y="408" width="904" height="106" rx="6"/>
+  <text class="lbl" x="44" y="432">Immutable Audit Guarantees</text>
+  <text class="small" x="44" y="454">1. Past cuts never mutate: get(a, x, 2026-03-15, cut=2) remains VALUE BLUE 1 after retroactive cut 3 RED.</text>
+  <text class="small" x="44" y="474">2. Hash chain BT-AUDIT-CHAIN-V2 hashes births without mutable dead and hashes closures at dead=n (prefix-immutable).</text>
+  <text class="small" x="44" y="494">3. Boundaries: 0001-01-01..9999-12-31 finite HI exclusive; only inf covers 9999-12-31. Hard bounds: 8 tenants x 64 puts.</text>
+</svg>

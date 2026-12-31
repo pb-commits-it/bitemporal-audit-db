@@ -132,7 +132,7 @@ verify_advisory_db() {
   local canon_db
   canon_db="$(readlink -f "$RUSTSEC_ADVISORY_DB")"
   [ -d "$canon_db" ] || die "advisory-db ($phase) is not a directory"
-  python3 -B - "$canon_db" "$phase" <<'PY'
+  python3 -I -B - "$canon_db" "$phase" <<'PY'
 import os, stat, sys
 db_path, phase = sys.argv[1], sys.argv[2]
 st = os.stat(db_path)
@@ -177,7 +177,7 @@ if [ "${GITLEAKS_CONFIG_TOML+x}" = "x" ]; then
   die "GITLEAKS_CONFIG_TOML override is forbidden"
 fi
 
-python3 -B - "$REPO_ROOT" <<'PY'
+python3 -I -B - "$REPO_ROOT" <<'PY'
 import os, pathlib, re, subprocess, sys
 
 repo = sys.argv[1]
@@ -273,7 +273,7 @@ TOTAL_COMMITS="$(git --no-optional-locks --no-replace-objects -C "$REPO_ROOT" re
 git --no-optional-locks --no-replace-objects -C "$REPO_ROOT" -c core.quotePath=true \
   log --all --numstat --format='COMMIT %H' >"$WORKDIR/git-numstat.txt"
 
-EXPECTED_COMMITS="$(python3 -B - "$WORKDIR/git-numstat.txt" "$TOTAL_COMMITS" <<'PY'
+EXPECTED_COMMITS="$(python3 -I -B - "$WORKDIR/git-numstat.txt" "$TOTAL_COMMITS" <<'PY'
 import re, sys
 
 lines = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().splitlines()
@@ -319,7 +319,7 @@ emit_redacted_gitleaks_failure() {
   local mode="$1"
   local rc="$2"
   local report="$3"
-  python3 -B - "$mode" "$rc" "$report" <<'PY' >&2
+  python3 -I -B - "$mode" "$rc" "$report" <<'PY' >&2
 import json, os, sys
 mode, rc, report = sys.argv[1], sys.argv[2], sys.argv[3]
 findings = []
@@ -355,7 +355,7 @@ if [ "$GL_GIT_RC" -ne 0 ]; then
   emit_redacted_gitleaks_failure "git" "$GL_GIT_RC" "$WORKDIR/gl-git.json"
 fi
 
-GL_GIT_INFO="$(python3 -B - "$WORKDIR/gl-git.log" "$WORKDIR/gl-git.json" "$EXPECTED_COMMITS" <<'PY'
+GL_GIT_INFO="$(python3 -I -B - "$WORKDIR/gl-git.log" "$WORKDIR/gl-git.json" "$EXPECTED_COMMITS" <<'PY'
 import json, re, sys
 
 log_text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
@@ -394,7 +394,7 @@ IFS=$'\t' read -r SCANNED_COMMITS GIT_SCANNED_BYTES <<< "$GL_GIT_INFO"
 mkdir -p "$WORKDIR/wt"
 chmod 0700 "$WORKDIR/wt"
 
-WT_INFO="$(python3 -B - "$REPO_ROOT" "$WORKDIR/wt" <<'PY'
+WT_INFO="$(python3 -I -B - "$REPO_ROOT" "$WORKDIR/wt" <<'PY'
 import os, shutil, sys
 
 src_root, dst_root = sys.argv[1], sys.argv[2]
@@ -441,7 +441,7 @@ if [ "$GL_DIR_RC" -ne 0 ]; then
   emit_redacted_gitleaks_failure "dir" "$GL_DIR_RC" "$WORKDIR/gl-dir.json"
 fi
 
-DIR_SCANNED_BYTES="$(python3 -B - "$WORKDIR/gl-dir.log" "$WORKDIR/gl-dir.json" "$WT_BYTES" <<'PY'
+DIR_SCANNED_BYTES="$(python3 -I -B - "$WORKDIR/gl-dir.log" "$WORKDIR/gl-dir.json" "$WT_BYTES" <<'PY'
 import json, re, sys
 
 log_text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
@@ -468,12 +468,12 @@ PY
 )" || die "gitleaks dir verification failed"
 
 # Stage 2: Locked 8-crate Cargo.lock, non-bundled rusqlite 0.44.0, no build.rs, zero unsafe in src/.
-python3 -B - "$REPO_ROOT" <<'PY'
+python3 -I -B - "$REPO_ROOT" <<'PY'
 import hashlib, os, re, sys, tomllib
 
 repo = sys.argv[1]
-expected_lock_sha = "2006d84a2f2dc6bf8e295cec0a179a5011d53c1bdbc9b952ee7c094873ae7e9d"
-expected_toml_sha = "9a77ecfd28ef7f91d35a88d68760fcde9e2c118fbcb18dd031541a643dca9fae"
+expected_lock_sha = "e7a88ca60decd986688b7d069f40769c9b7882548d878d555792685d5497e565"
+expected_toml_sha = "c6c818f0242201e3b90b4001074601f134dd2ec28517743a428c9f0314ffdbc2"
 
 # 1. Cargo.lock exact pin & structure.
 lock_path = os.path.join(repo, "Cargo.lock")
@@ -491,7 +491,7 @@ if not isinstance(pkgs, list) or len(pkgs) != 9:
     sys.exit(1)
 
 expected_pkgs = {
-    ("bitemporal-audit-db", "0.1.0"),
+    ("bitemporal-audit-db", "0.2.0"),
     ("bitflags", "2.13.2"),
     ("fallible-iterator", "0.3.0"),
     ("fallible-streaming-iterator", "0.1.9"),
@@ -528,6 +528,10 @@ if deps != {"rusqlite": {"version": "0.44.0", "default-features": False}}:
 pkg_license = toml_data.get("package", {}).get("license")
 if pkg_license != "MIT":
     sys.stderr.write(f"unexpected Cargo.toml package.license: {pkg_license!r}\n")
+    sys.exit(1)
+pkg_msrv = toml_data.get("package", {}).get("rust-version")
+if pkg_msrv != "1.89.0":
+    sys.stderr.write(f"unexpected Cargo.toml package.rust-version: {pkg_msrv!r}\n")
     sys.exit(1)
 
 for forbidden_key in ("dev-dependencies", "build-dependencies", "patch", "replace", "workspace"):
@@ -583,7 +587,11 @@ if sorted(found_rs) != expected_rs:
     sys.stderr.write(f"expected exact Rust files {expected_rs!r}, found {sorted(found_rs)!r}\n")
     sys.exit(1)
 
-# 4. Zero unsafe or allow/warn(unsafe_code) across src/**/*.rs.
+# 4. Require #![forbid(unsafe_code)] in src/main.rs and zero unsafe across src/**/*.rs.
+main_src = open(os.path.join(repo, "src/main.rs"), "r", encoding="utf-8", errors="strict").read()
+if "#![forbid(unsafe_code)]" not in main_src:
+    sys.stderr.write("missing #![forbid(unsafe_code)] in src/main.rs\n")
+    sys.exit(1)
 unsafe_re = re.compile(r"\bunsafe\b|(?:allow|warn)\s*\([^)]*\bunsafe_code\b")
 for rel in expected_rs:
     src_text = open(os.path.join(repo, rel), "r", encoding="utf-8", errors="strict").read()
@@ -607,7 +615,7 @@ if [ "$AUDIT_RC" -ne 0 ]; then
   die "cargo-audit failed with exit code $AUDIT_RC"
 fi
 
-AUDIT_INFO="$(python3 -B - "$WORKDIR/cargo-audit.log" <<'PY'
+AUDIT_INFO="$(python3 -I -B - "$WORKDIR/cargo-audit.log" <<'PY'
 import re, sys
 
 text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
@@ -640,14 +648,14 @@ IFS=$'\t' read -r ADVISORIES_LOADED AUDIT_SCANNED <<< "$AUDIT_INFO"
 verify_advisory_db "post-audit"
 
 # Stage 4: Pre-public repository hygiene check.
-python3 -B "$REPO_ROOT/tests/hygiene.py" --repo "$REPO_ROOT" --mode security-sh >/dev/null \
+python3 -I -B "$REPO_ROOT/tests/hygiene.py" --repo "$REPO_ROOT" --mode security-sh >/dev/null \
   || die "Stage 4 repository hygiene check failed"
 
 # Spotless clone post-check.
 [ ! -e "$REPO_ROOT/target" ] && [ ! -L "$REPO_ROOT/target" ] \
   || die "target/ was created inside repository"
 
-python3 -B - "$REPO_ROOT" <<'PY'
+python3 -I -B - "$REPO_ROOT" <<'PY'
 import os, sys
 root = sys.argv[1]
 for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
