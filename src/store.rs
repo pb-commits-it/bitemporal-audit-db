@@ -33,17 +33,26 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OpenFlags, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{
+    params, params_from_iter, Connection, Error as SqlError, ErrorCode, OpenFlags,
+    OptionalExtension,
+};
 
 use crate::domain::{
     check_live_disjoint, check_temporal_fk, coalesce_segments, format_coalesce, format_fk_check,
     format_get_response, is_valid_date, is_valid_id, is_valid_stamp, is_valid_tag, plan_patch,
     validate_and_format_history, validate_event_fk_row, validate_range, validate_temporal_fk_row,
-    verify_replay_derivation, Command, ErrCode, EventFkRow, EventRow, JournalMode, LiveSeg,
-    NewBirth, SegmentRow, TemporalFkRow, VisibleSeg, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT,
-    MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL, MAX_TENANTS,
+    validate_visible_segments, verify_replay_derivation, Command, ErrCode, EventFkRow, EventRow,
+    JournalMode, KeySpec, LiveSeg, NewBirth, QueryFormat, SegmentRow, TagSpec, TemporalFkRow,
+    VisibleSeg, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT, MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL,
+    MAX_TENANTS,
 };
 use crate::hash::{build_journal, ct_eq_hex64, format_journal};
+use crate::query::{
+    compute_timeline_diff, format_diff, format_query_json, format_query_plan, format_query_text,
+    select_query_sql, validate_query_rows, QueryRow,
+};
 
 const APP_ID_V1: i64 = 0x4254_4131;
 const USER_VERSION_V1: i64 = 1;
@@ -1345,6 +1354,140 @@ fn cmd_fk_check(
     format_fk_check(&violations)
 }
 
+fn cmd_diff(db: &str, tenant: &str, key: &str, cut_a: i64, cut_b: i64) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, false)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+    if cut_a > head || cut_b > head {
+        tx.rollback();
+        return Err(ErrCode::Future);
+    }
+
+    let segs_a = fetch_visible_segments(&conn, tenant, key, cut_a)?;
+    let segs_b = fetch_visible_segments(&conn, tenant, key, cut_b)?;
+    tx.rollback();
+
+    validate_visible_segments(&segs_a, cut_a, head)?;
+    validate_visible_segments(&segs_b, cut_b, head)?;
+    let spans = compute_timeline_diff(&segs_a, &segs_b);
+    format_diff(tenant, key, cut_a, cut_b, &spans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_query(
+    db: &str,
+    tenant: &str,
+    key_spec: &KeySpec,
+    from_day: &str,
+    to_day: Option<&str>,
+    tag_spec: &TagSpec,
+    cut: i64,
+    format: QueryFormat,
+) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, false)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+    if cut > head {
+        tx.rollback();
+        return Err(ErrCode::Future);
+    }
+
+    let (sql, plan) = select_query_sql(key_spec, to_day.is_some(), tag_spec);
+    let mut bind_vals: Vec<SqlValue> = Vec::with_capacity(6);
+    bind_vals.push(SqlValue::Text(tenant.to_owned()));
+    if let KeySpec::Exact(k) = key_spec {
+        bind_vals.push(SqlValue::Text(k.clone()));
+    }
+    bind_vals.push(SqlValue::Integer(cut));
+    bind_vals.push(SqlValue::Text(from_day.to_owned()));
+    if let Some(td) = to_day {
+        bind_vals.push(SqlValue::Text(td.to_owned()));
+    }
+    if let TagSpec::Exact(t) = tag_spec {
+        bind_vals.push(SqlValue::Text(t.clone()));
+    }
+
+    let eqp: Vec<String> = if matches!(format, QueryFormat::Plan | QueryFormat::Json) {
+        let eqp_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn
+            .prepare(&eqp_sql)
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind_vals.iter()), |r| {
+                r.get::<_, String>(3)
+            })
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_err(&e, false))?
+    } else {
+        Vec::new()
+    };
+
+    if format == QueryFormat::Plan {
+        tx.rollback();
+        return format_query_plan(plan, &eqp);
+    }
+
+    let rows: Vec<QueryRow> = {
+        let mut stmt = conn.prepare(sql).map_err(|e| map_sqlite_err(&e, false))?;
+        let mapped = stmt
+            .query_map(params_from_iter(bind_vals.iter()), |r| {
+                Ok(QueryRow {
+                    key: r.get(0)?,
+                    born: r.get(1)?,
+                    dead: r.get(2)?,
+                    lo: r.get(3)?,
+                    hi: r.get(4)?,
+                    tag: r.get(5)?,
+                    origin: r.get(6)?,
+                })
+            })
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_err(&e, false))?
+    };
+
+    tx.rollback();
+
+    validate_query_rows(&rows, cut, head)?;
+    match format {
+        QueryFormat::Text => {
+            format_query_text(tenant, key_spec, from_day, to_day, tag_spec, cut, &rows)
+        }
+        QueryFormat::Json => format_query_json(
+            tenant, key_spec, from_day, to_day, tag_spec, cut, plan, &eqp, &rows,
+        ),
+        QueryFormat::Plan => format_query_plan(plan, &eqp),
+    }
+}
+
 pub fn execute(cmd: Command) -> Result<String, ErrCode> {
     match cmd {
         Command::Init { db } => cmd_init(&db),
@@ -1417,5 +1560,31 @@ pub fn execute(cmd: Command) -> Result<String, ErrCode> {
             cut,
             expected_hash,
         } => cmd_verify_chain(&db, &tenant, cut, &expected_hash),
+        Command::Diff {
+            db,
+            tenant,
+            key,
+            cut_a,
+            cut_b,
+        } => cmd_diff(&db, &tenant, &key, cut_a, cut_b),
+        Command::Query {
+            db,
+            tenant,
+            key_spec,
+            from_day,
+            to_day,
+            tag_spec,
+            cut,
+            format,
+        } => cmd_query(
+            &db,
+            &tenant,
+            &key_spec,
+            &from_day,
+            to_day.as_deref(),
+            &tag_spec,
+            cut,
+            format,
+        ),
     }
 }

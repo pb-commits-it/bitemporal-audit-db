@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -23,7 +24,7 @@ if sys.version_info < (3, 11):
     sys.stderr.write("HARNESS ERROR: Python >= 3.11 is required\n")
     sys.exit(2)
 
-AVAILABLE_SUITES: tuple[str, ...] = ("fk", "chain")
+AVAILABLE_SUITES: tuple[str, ...] = ("fk", "chain", "diff")
 
 GOLDEN_H0_A = "19c90a7fef88ba110b32f3a0b77642f9f7ab6578785ce21fba4358c910ee5186"
 GOLDEN_H1_A = "73f00b12f01f240c104c766cc3ee5f79a0c197e94039c636c9d2aca10bcaff35"
@@ -992,6 +993,259 @@ class Driver:
             )
             self.bump("chain_checks", 9)
 
+    # ------------------------------------------------------------------
+    # Suite: diff (bitemporal timeline diff & indexed SQL/JSON query)
+    # ------------------------------------------------------------------
+    def run_suite_diff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bt-audit-v2-diff-") as td:
+            os.chmod(td, 0o700)
+            cwd = pathlib.Path(td)
+
+            self.expect_cli(cwd, ["q.db", "init"], "diff.init", exp_rc=0, exp_out="OK\n")
+            setup_puts = [
+                ("r1", "2026-03-01T00:00:00Z", "x", "2026-03-10", "2026-04-01", "BLUE", "OK 1\n"),
+                ("r2", "2026-03-02T00:00:00Z", "x", "2026-04-01", "inf", "GREEN", "OK 2\n"),
+                # Same-tag origin change on [14, 18)
+                ("r3", "2026-03-03T00:00:00Z", "x", "2026-03-14", "2026-03-18", "BLUE", "OK 3\n"),
+                # HOLE across [18, 04-03)
+                ("r4", "2026-03-04T00:00:00Z", "x", "2026-03-18", "2026-04-03", "HOLE", "OK 4\n"),
+                # Second key y
+                ("r5", "2026-03-05T00:00:00Z", "y", "2026-03-05", "2026-03-20", "RED", "OK 5\n"),
+                ("r6", "2026-03-06T00:00:00Z", "y", "2026-03-25", "inf", "HOLE", "OK 6\n"),
+            ]
+            for idx, (req, stamp, key, lo, hi, tag, exp) in enumerate(setup_puts, 1):
+                self.expect_cli(
+                    cwd,
+                    ["q.db", "put", "a", req, stamp, key, lo, hi, tag],
+                    f"diff.setup.{idx}",
+                    exp_rc=0,
+                    exp_out=exp,
+                )
+
+            # 1. Reflexive diff is empty.
+            self.expect_cli(
+                cwd,
+                ["q.db", "diff", "a", "x", "4", "4"],
+                "diff.reflexive",
+                exp_rc=0,
+                exp_out="DIFF a x 4 4 0\n",
+            )
+            # 2. Same-tag origin change (cut 2 -> cut 3): coalesce merges BLUE, diff exposes origin 1 -> 3!
+            self.expect_cli(
+                cwd,
+                ["q.db", "coalesce", "a", "x", "3"],
+                "diff.coalesce_merges_origins",
+                exp_rc=0,
+                exp_out=(
+                    "COALESCE a x 3 2\n"
+                    "M 2026-03-10 2026-04-01 BLUE 1 3 3\n"
+                    "M 2026-04-01 inf GREEN 2 2 1\n"
+                ),
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "diff", "a", "x", "2", "3"],
+                "diff.origin_change_fwd",
+                exp_rc=0,
+                exp_out=(
+                    "DIFF a x 2 3 1\n"
+                    "D 2026-03-14 2026-03-18 VALUE:BLUE:1 -> VALUE:BLUE:3\n"
+                ),
+            )
+            # 3. Forward & reverse diff across HOLE and inf.
+            self.expect_cli(
+                cwd,
+                ["q.db", "diff", "a", "x", "2", "4"],
+                "diff.fwd_2_4",
+                exp_rc=0,
+                exp_out=(
+                    "DIFF a x 2 4 3\n"
+                    "D 2026-03-14 2026-03-18 VALUE:BLUE:1 -> VALUE:BLUE:3\n"
+                    "D 2026-03-18 2026-04-01 VALUE:BLUE:1 -> HOLE:4\n"
+                    "D 2026-04-01 2026-04-03 VALUE:GREEN:2 -> HOLE:4\n"
+                ),
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "diff", "a", "x", "4", "2"],
+                "diff.rev_4_2",
+                exp_rc=0,
+                exp_out=(
+                    "DIFF a x 4 2 3\n"
+                    "D 2026-03-14 2026-03-18 VALUE:BLUE:3 -> VALUE:BLUE:1\n"
+                    "D 2026-03-18 2026-04-01 HOLE:4 -> VALUE:BLUE:1\n"
+                    "D 2026-04-01 2026-04-03 HOLE:4 -> VALUE:GREEN:2\n"
+                ),
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "diff", "a", "x", "0", "2"],
+                "diff.from_cut0_inf",
+                exp_rc=0,
+                exp_out=(
+                    "DIFF a x 0 2 2\n"
+                    "D 2026-03-10 2026-04-01 ABSENT -> VALUE:BLUE:1\n"
+                    "D 2026-04-01 inf ABSENT -> VALUE:GREEN:2\n"
+                ),
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "diff", "a", "x", "2", "7"],
+                "diff.future",
+                exp_rc=3,
+                exp_err="ERR FUTURE\n",
+            )
+            self.bump("diff_checks", 13)
+
+            # 4. Indexed query: text, json (bt-audit/query/v2), and plan across ALL 12 combinations.
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "ALL", "2026-03-15", "2026-04-05", "all", "6", "text"],
+                "diff.query.all_window_text",
+                exp_rc=0,
+                exp_out=(
+                    "Q a ALL 2026-03-15 2026-04-05 all 6 5\n"
+                    "S x 3 inf 2026-03-14 2026-03-18 BLUE 3\n"
+                    "S x 4 inf 2026-03-18 2026-04-03 HOLE 4\n"
+                    "S x 4 inf 2026-04-03 inf GREEN 2\n"
+                    "S y 5 inf 2026-03-05 2026-03-20 RED 5\n"
+                    "S y 6 inf 2026-03-25 inf HOLE 6\n"
+                ),
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "ALL", "2026-03-15", "2026-04-05", "nohole", "6", "text"],
+                "diff.query.nohole_text",
+                exp_rc=0,
+                exp_out=(
+                    "Q a ALL 2026-03-15 2026-04-05 nohole 6 3\n"
+                    "S x 3 inf 2026-03-14 2026-03-18 BLUE 3\n"
+                    "S x 4 inf 2026-04-03 inf GREEN 2\n"
+                    "S y 5 inf 2026-03-05 2026-03-20 RED 5\n"
+                ),
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "x", "2026-03-01", "inf", "BLUE", "6", "text"],
+                "diff.query.exact_key_tag_inf",
+                exp_rc=0,
+                exp_out=(
+                    "Q a x 2026-03-01 inf BLUE 6 2\n"
+                    "S x 3 inf 2026-03-10 2026-03-14 BLUE 1\n"
+                    "S x 3 inf 2026-03-14 2026-03-18 BLUE 3\n"
+                ),
+            )
+
+            idx_re = re.compile(r"USING (?:COVERING )?INDEX sqlite_autoindex_segments_1")
+
+            # JSON format verification
+            rc, json_out, jerr = self.run_cli(
+                cwd,
+                ["q.db", "query", "a", "x", "2026-03-15", "2026-04-02", "nohole", "4", "json"],
+                "diff.query.json",
+            )
+            check(rc == 0 and jerr == "", f"diff: query json failed rc={rc} err={jerr!r}")
+            parsed = json.loads(json_out)
+            check(parsed["schema"] == "bt-audit/query/v2", "diff: json schema mismatch")
+            check(parsed["tenant"] == "a" and parsed["key_spec"] == "x", "diff: json header mismatch")
+            check(parsed["from_day"] == "2026-03-15" and parsed["to_day"] == "2026-04-02", "diff: json range mismatch")
+            check(parsed["tag_spec"] == "nohole" and parsed["cut"] == 4, "diff: json tag/cut mismatch")
+            check(
+                parsed["strategy"] == "KeyIndexScan"
+                and parsed["index"] == "sqlite_autoindex_segments_1",
+                f"diff: json plan mismatch {parsed!r}",
+            )
+            check(
+                parsed["rows"]
+                == [
+                    {
+                        "born": 3,
+                        "dead": None,
+                        "hi": "2026-03-18",
+                        "key": "x",
+                        "lo": "2026-03-14",
+                        "origin": 3,
+                        "tag": "BLUE",
+                    }
+                ],
+                f"diff: json rows mismatch {parsed['rows']!r}",
+            )
+            check(
+                any(idx_re.search(line) for line in parsed["eqp"]),
+                f"diff: json eqp missing index: {parsed['eqp']!r}",
+            )
+            check(
+                json.dumps(parsed, sort_keys=True, separators=(",", ":")) + "\n" == json_out,
+                "diff: json output is not canonical sorted-key RFC 8259",
+            )
+
+            # EXPLAIN QUERY PLAN verification across all 12 static SQL templates.
+            combo_idx = 0
+            for ks in ("ALL", "x"):
+                exp_strat = "TenantPrefixScan" if ks == "ALL" else "KeyIndexScan"
+                for td_arg in ("2026-04-01", "inf"):
+                    for ts in ("all", "nohole", "BLUE"):
+                        combo_idx += 1
+                        rc, pout, perr = self.run_cli(
+                            cwd,
+                            ["q.db", "query", "a", ks, "2026-03-01", td_arg, ts, "6", "plan"],
+                            f"diff.query.plan.{combo_idx}",
+                        )
+                        check(rc == 0 and perr == "", f"diff: plan.{combo_idx} failed rc={rc} err={perr!r}")
+                        plines = pout.splitlines()
+                        check(
+                            len(plines) >= 2
+                            and plines[0] == f"PLAN {exp_strat} sqlite_autoindex_segments_1",
+                            f"diff: unexpected PLAN header {plines!r}",
+                        )
+                        eqp_text = "\n".join(plines[1:])
+                        check(
+                            bool(idx_re.search(eqp_text)),
+                            f"diff: missing index usage in EQP for combo {combo_idx}: {eqp_text!r}",
+                        )
+                        check(
+                            "SCAN segments" not in eqp_text,
+                            f"diff: forbidden table scan in EQP for combo {combo_idx}: {eqp_text!r}",
+                        )
+
+            # Grammar rejections: shell-hostile '*' and '!HOLE', bad format, inverted range, FUTURE.
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "*", "2026-03-01", "inf", "all", "6", "text"],
+                "diff.err.star_key",
+                exp_rc=2,
+                exp_err="ERR ID\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "ALL", "2026-03-01", "inf", "!HOLE", "6", "text"],
+                "diff.err.bang_hole_tag",
+                exp_rc=2,
+                exp_err="ERR TAG\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "ALL", "2026-03-01", "inf", "all", "6", "xml"],
+                "diff.err.bad_format",
+                exp_rc=2,
+                exp_err="ERR USAGE\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "ALL", "2026-04-01", "2026-03-01", "all", "6", "text"],
+                "diff.err.bad_range",
+                exp_rc=2,
+                exp_err="ERR RANGE\n",
+            )
+            self.expect_cli(
+                cwd,
+                ["q.db", "query", "a", "ALL", "2026-03-01", "inf", "all", "7", "text"],
+                "diff.err.query_future",
+                exp_rc=3,
+                exp_err="ERR FUTURE\n",
+            )
+            self.bump("diff_checks", 21)
+
 
 def parse_suites(raw: str) -> list[str]:
     if raw == "all":
@@ -1036,6 +1290,7 @@ def main(argv: list[str]) -> int:
     dispatch = {
         "fk": driver.run_suite_fk,
         "chain": driver.run_suite_chain,
+        "diff": driver.run_suite_diff,
     }
     try:
         for suite in suites:

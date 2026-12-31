@@ -4,6 +4,7 @@
 
 mod domain;
 mod hash;
+mod query;
 mod store;
 
 use std::env;

@@ -110,6 +110,45 @@ pub enum JournalMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySpec {
+    All,
+    Exact(String),
+}
+
+impl KeySpec {
+    pub fn as_str(&self) -> &str {
+        match self {
+            KeySpec::All => "ALL",
+            KeySpec::Exact(k) => k.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagSpec {
+    All,
+    NotHole,
+    Exact(String),
+}
+
+impl TagSpec {
+    pub fn as_str(&self) -> &str {
+        match self {
+            TagSpec::All => "all",
+            TagSpec::NotHole => "nohole",
+            TagSpec::Exact(t) => t.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryFormat {
+    Text,
+    Json,
+    Plan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Init {
         db: String,
@@ -169,6 +208,23 @@ pub enum Command {
         tenant: String,
         cut: Option<i64>,
         expected_hash: String,
+    },
+    Diff {
+        db: String,
+        tenant: String,
+        key: String,
+        cut_a: i64,
+        cut_b: i64,
+    },
+    Query {
+        db: String,
+        tenant: String,
+        key_spec: KeySpec,
+        from_day: String,
+        to_day: Option<String>,
+        tag_spec: TagSpec,
+        cut: i64,
+        format: QueryFormat,
     },
 }
 
@@ -697,6 +753,76 @@ pub fn parse_args(raw_args: &[OsString]) -> Result<Command, ErrCode> {
             }
             _ => Err(ErrCode::Usage),
         },
+        "diff" => {
+            if args.len() != 6 {
+                return Err(ErrCode::Usage);
+            }
+            let tenant = args[2];
+            if !is_valid_id(tenant) {
+                return Err(ErrCode::Id);
+            }
+            let key = args[3];
+            if !is_valid_id(key) {
+                return Err(ErrCode::Id);
+            }
+            let cut_a = parse_cut(args[4])?;
+            let cut_b = parse_cut(args[5])?;
+            Ok(Command::Diff {
+                db: db.to_owned(),
+                tenant: tenant.to_owned(),
+                key: key.to_owned(),
+                cut_a,
+                cut_b,
+            })
+        }
+        "query" => {
+            if args.len() != 9 {
+                return Err(ErrCode::Usage);
+            }
+            let tenant = args[2];
+            if !is_valid_id(tenant) {
+                return Err(ErrCode::Id);
+            }
+            let key_spec = if args[3] == "ALL" {
+                KeySpec::All
+            } else if is_valid_id(args[3]) {
+                KeySpec::Exact(args[3].to_owned())
+            } else {
+                return Err(ErrCode::Id);
+            };
+            let from_day = args[4];
+            if !is_valid_date(from_day) {
+                return Err(ErrCode::Date);
+            }
+            let to_day = parse_hi(args[5])?;
+            let tag_spec = if args[6] == "all" {
+                TagSpec::All
+            } else if args[6] == "nohole" {
+                TagSpec::NotHole
+            } else if is_valid_tag(args[6]) {
+                TagSpec::Exact(args[6].to_owned())
+            } else {
+                return Err(ErrCode::Tag);
+            };
+            let cut = parse_cut(args[7])?;
+            let format = match args[8] {
+                "text" => QueryFormat::Text,
+                "json" => QueryFormat::Json,
+                "plan" => QueryFormat::Plan,
+                _ => return Err(ErrCode::Usage),
+            };
+            validate_range(from_day, to_day.as_deref())?;
+            Ok(Command::Query {
+                db: db.to_owned(),
+                tenant: tenant.to_owned(),
+                key_spec,
+                from_day: from_day.to_owned(),
+                to_day,
+                tag_spec,
+                cut,
+                format,
+            })
+        }
         _ => Err(ErrCode::Usage),
     }
 }
@@ -1223,14 +1349,8 @@ pub fn validate_and_format_history(
     Ok(out)
 }
 
-/// Validate visibility, ordering, and pairwise disjointness at `cut <= head`,
-/// then merge touching same-tag spans (regardless of origin) while preserving
-/// `HOLE` distinct from `ABSENT`.
-pub fn coalesce_segments(
-    segs: &[VisibleSeg],
-    cut: i64,
-    head: i64,
-) -> Result<Vec<CoalescedSpan>, ErrCode> {
+/// Validate visibility, ordering, and pairwise disjointness of segments at `cut <= head`.
+pub fn validate_visible_segments(segs: &[VisibleSeg], cut: i64, head: i64) -> Result<(), ErrCode> {
     if cut < 0 || cut > head || head > MAX_PUTS_PER_TENANT {
         return Err(ErrCode::State);
     }
@@ -1238,7 +1358,6 @@ pub fn coalesce_segments(
         return Err(ErrCode::State);
     }
 
-    let mut out: Vec<CoalescedSpan> = Vec::with_capacity(segs.len());
     let mut prev_hi: Option<&str> = None;
     let mut has_prev = false;
 
@@ -1270,7 +1389,22 @@ pub fn coalesce_segments(
         }
         prev_hi = seg.hi.as_deref();
         has_prev = true;
+    }
+    Ok(())
+}
 
+/// Validate visibility, ordering, and pairwise disjointness at `cut <= head`,
+/// then merge touching same-tag spans (regardless of origin) while preserving
+/// `HOLE` distinct from `ABSENT`.
+pub fn coalesce_segments(
+    segs: &[VisibleSeg],
+    cut: i64,
+    head: i64,
+) -> Result<Vec<CoalescedSpan>, ErrCode> {
+    validate_visible_segments(segs, cut, head)?;
+
+    let mut out: Vec<CoalescedSpan> = Vec::with_capacity(segs.len());
+    for seg in segs {
         if let Some(last) = out.last_mut() {
             if last.hi.as_deref() == Some(seg.lo.as_str()) && last.tag == seg.tag {
                 last.hi = seg.hi.clone();
