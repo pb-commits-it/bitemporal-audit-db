@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod domain;
+#[cfg(test)]
+mod fuzz;
 mod hash;
 mod query;
 mod snapshot;
