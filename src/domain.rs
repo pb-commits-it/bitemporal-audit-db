@@ -20,6 +20,7 @@ pub const MAX_SEGMENTS_TOTAL: usize = 1536;
 pub const MAX_LIVE_PER_TENANT: usize = 128;
 pub const MAX_HISTORY_LINES: usize = 257;
 pub const MAX_HISTORY_LINE_BYTES: usize = 96;
+pub const MAX_FK_VIOLATIONS: usize = 256;
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub enum ErrCode {
     Reuse,
     Clock,
     Limit,
+    RefInt,
     // Exit 4: invariant / contention / storage errors
     State,
     Busy,
@@ -63,6 +65,7 @@ impl ErrCode {
             ErrCode::Reuse => "REUSE",
             ErrCode::Clock => "CLOCK",
             ErrCode::Limit => "LIMIT",
+            ErrCode::RefInt => "REFINT",
             ErrCode::State => "STATE",
             ErrCode::Busy => "BUSY",
             ErrCode::Store => "STORE",
@@ -84,7 +87,8 @@ impl ErrCode {
             | ErrCode::Future
             | ErrCode::Reuse
             | ErrCode::Clock
-            | ErrCode::Limit => 3,
+            | ErrCode::Limit
+            | ErrCode::RefInt => 3,
             ErrCode::State | ErrCode::Busy | ErrCode::Store => 4,
         }
     }
@@ -115,6 +119,30 @@ pub enum Command {
     History {
         db: String,
         tenant: String,
+    },
+    Coalesce {
+        db: String,
+        tenant: String,
+        key: String,
+        cut: i64,
+    },
+    FkCheck {
+        db: String,
+        tenant: String,
+        child_key: String,
+        parent_key: String,
+        cut: i64,
+    },
+    PutFk {
+        db: String,
+        tenant: String,
+        request: String,
+        stamp: String,
+        key: String,
+        lo: String,
+        hi: Option<String>,
+        tag: String,
+        parent_key: String,
     },
 }
 
@@ -155,6 +183,76 @@ pub struct SegmentRow {
     pub hi: Option<String>,
     pub tag: String,
     pub origin: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleSeg {
+    pub born: i64,
+    pub dead: Option<i64>,
+    pub lo: String,
+    pub hi: Option<String>,
+    pub tag: String,
+    pub origin: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoalescedSpan {
+    pub lo: String,
+    pub hi: Option<String>,
+    pub tag: String,
+    pub min_origin: i64,
+    pub max_origin: i64,
+    pub seg_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FkViolation {
+    pub lo: String,
+    pub hi: Option<String>,
+    pub child_tag: String,
+    pub parent_reason: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporalFkRow {
+    pub child_key: String,
+    pub parent_key: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFkRow {
+    pub n: i64,
+    pub parent_key: String,
+}
+
+pub fn validate_temporal_fk_row(row: &TemporalFkRow, head: i64) -> Result<(), ErrCode> {
+    if !is_valid_id(&row.child_key)
+        || !is_valid_id(&row.parent_key)
+        || row.child_key == row.parent_key
+        || row.created_at < 1
+        || row.created_at > head
+    {
+        return Err(ErrCode::State);
+    }
+    Ok(())
+}
+
+pub fn validate_event_fk_row(row: &EventFkRow, child_key: &str, head: i64) -> Result<(), ErrCode> {
+    if row.n < 1 || row.n > head || !is_valid_id(&row.parent_key) || row.parent_key == child_key {
+        return Err(ErrCode::State);
+    }
+    Ok(())
+}
+
+/// Convert a 1-based event ordinal to a safe 0-based slice index without overflow or wraparound.
+pub fn checked_event_index(x: i64, len: usize) -> Result<usize, ErrCode> {
+    let zero_based = x.checked_sub(1).ok_or(ErrCode::State)?;
+    let idx = usize::try_from(zero_based).map_err(|_| ErrCode::State)?;
+    if idx >= len {
+        return Err(ErrCode::State);
+    }
+    Ok(idx)
 }
 
 pub fn is_valid_arg_envelope(bytes: &[u8]) -> bool {
@@ -421,16 +519,108 @@ pub fn parse_args(raw_args: &[OsString]) -> Result<Command, ErrCode> {
                 tenant: tenant.to_owned(),
             })
         }
+        "coalesce" => {
+            if args.len() != 5 {
+                return Err(ErrCode::Usage);
+            }
+            let tenant = args[2];
+            if !is_valid_id(tenant) {
+                return Err(ErrCode::Id);
+            }
+            let key = args[3];
+            if !is_valid_id(key) {
+                return Err(ErrCode::Id);
+            }
+            let cut = parse_cut(args[4])?;
+            Ok(Command::Coalesce {
+                db: db.to_owned(),
+                tenant: tenant.to_owned(),
+                key: key.to_owned(),
+                cut,
+            })
+        }
+        "fk-check" => {
+            if args.len() != 6 {
+                return Err(ErrCode::Usage);
+            }
+            let tenant = args[2];
+            if !is_valid_id(tenant) {
+                return Err(ErrCode::Id);
+            }
+            let child_key = args[3];
+            if !is_valid_id(child_key) {
+                return Err(ErrCode::Id);
+            }
+            let parent_key = args[4];
+            if !is_valid_id(parent_key) {
+                return Err(ErrCode::Id);
+            }
+            let cut = parse_cut(args[5])?;
+            if child_key == parent_key {
+                return Err(ErrCode::Usage);
+            }
+            Ok(Command::FkCheck {
+                db: db.to_owned(),
+                tenant: tenant.to_owned(),
+                child_key: child_key.to_owned(),
+                parent_key: parent_key.to_owned(),
+                cut,
+            })
+        }
+        "put-fk" => {
+            if args.len() != 10 {
+                return Err(ErrCode::Usage);
+            }
+            let tenant = args[2];
+            if !is_valid_id(tenant) {
+                return Err(ErrCode::Id);
+            }
+            let request = args[3];
+            if !is_valid_id(request) {
+                return Err(ErrCode::Id);
+            }
+            let stamp = args[4];
+            if !is_valid_stamp(stamp) {
+                return Err(ErrCode::Stamp);
+            }
+            let key = args[5];
+            if !is_valid_id(key) {
+                return Err(ErrCode::Id);
+            }
+            let lo = args[6];
+            if !is_valid_date(lo) {
+                return Err(ErrCode::Date);
+            }
+            let hi = parse_hi(args[7])?;
+            let tag = args[8];
+            if !is_valid_tag(tag) {
+                return Err(ErrCode::Tag);
+            }
+            let parent_key = args[9];
+            if !is_valid_id(parent_key) {
+                return Err(ErrCode::Id);
+            }
+            validate_range(lo, hi.as_deref())?;
+            if key == parent_key {
+                return Err(ErrCode::Usage);
+            }
+            Ok(Command::PutFk {
+                db: db.to_owned(),
+                tenant: tenant.to_owned(),
+                request: request.to_owned(),
+                stamp: stamp.to_owned(),
+                key: key.to_owned(),
+                lo: lo.to_owned(),
+                hi,
+                tag: tag.to_owned(),
+                parent_key: parent_key.to_owned(),
+            })
+        }
         _ => Err(ErrCode::Usage),
     }
 }
 
-pub fn intervals_intersect(
-    a_lo: &str,
-    a_hi: Option<&str>,
-    b_lo: &str,
-    b_hi: Option<&str>,
-) -> bool {
+pub fn intervals_intersect(a_lo: &str, a_hi: Option<&str>, b_lo: &str, b_hi: Option<&str>) -> bool {
     let a_lt_b_hi = match b_hi {
         None => true,
         Some(bh) => a_lo < bh,
@@ -476,7 +666,9 @@ pub fn check_live_disjoint(segs: &[LiveSeg], max_n: i64) -> Result<(), ErrCode> 
         if !is_valid_date(&seg.lo)
             || !seg.hi.as_deref().is_none_or(is_valid_date)
             || !is_valid_tag(&seg.tag)
-            || !(1 <= seg.origin && seg.origin <= seg.born && seg.born <= max_n)
+            || seg.origin < 1
+            || seg.origin > seg.born
+            || seg.born > max_n
         {
             return Err(ErrCode::State);
         }
@@ -628,11 +820,11 @@ pub fn validate_and_format_history(
     let mut births_per_n = vec![0usize; events.len()];
     let mut live_count = 0usize;
     for seg in segments {
-        if !(1 <= seg.origin && seg.origin <= seg.born && seg.born <= head) {
+        if seg.origin < 1 || seg.origin > seg.born || seg.born > head {
             return Err(ErrCode::State);
         }
         if let Some(d) = seg.dead {
-            if !(seg.born < d && d <= head) {
+            if seg.born >= d || d > head {
                 return Err(ErrCode::State);
             }
         } else {
@@ -646,8 +838,10 @@ pub fn validate_and_format_history(
         {
             return Err(ErrCode::State);
         }
-        let orig_ev = &events[(seg.origin - 1) as usize];
-        let born_ev = &events[(seg.born - 1) as usize];
+        let orig_idx = checked_event_index(seg.origin, events.len())?;
+        let born_idx = checked_event_index(seg.born, events.len())?;
+        let orig_ev = &events[orig_idx];
+        let born_ev = &events[born_idx];
         if seg.key != orig_ev.key || seg.key != born_ev.key || seg.tag != orig_ev.tag {
             return Err(ErrCode::State);
         }
@@ -659,7 +853,7 @@ pub fn validate_and_format_history(
         ) {
             return Err(ErrCode::State);
         }
-        births_per_n[(seg.born - 1) as usize] += 1;
+        births_per_n[born_idx] += 1;
     }
 
     if live_count > MAX_LIVE_PER_TENANT {
@@ -739,4 +933,424 @@ pub fn validate_and_format_history(
     }
 
     Ok(out)
+}
+
+/// Validate visibility, ordering, and pairwise disjointness at `cut <= head`,
+/// then merge touching same-tag spans (regardless of origin) while preserving
+/// `HOLE` distinct from `ABSENT`.
+pub fn coalesce_segments(
+    segs: &[VisibleSeg],
+    cut: i64,
+    head: i64,
+) -> Result<Vec<CoalescedSpan>, ErrCode> {
+    if cut < 0 || cut > head || head > MAX_PUTS_PER_TENANT {
+        return Err(ErrCode::State);
+    }
+    if cut == 0 && !segs.is_empty() {
+        return Err(ErrCode::State);
+    }
+
+    let mut out: Vec<CoalescedSpan> = Vec::with_capacity(segs.len());
+    let mut prev_hi: Option<&str> = None;
+    let mut has_prev = false;
+
+    for seg in segs {
+        if !is_valid_date(&seg.lo)
+            || !seg.hi.as_deref().is_none_or(is_valid_date)
+            || !is_valid_tag(&seg.tag)
+            || validate_range(&seg.lo, seg.hi.as_deref()).is_err()
+            || seg.origin < 1
+            || seg.origin > seg.born
+            || seg.born > cut
+        {
+            return Err(ErrCode::State);
+        }
+        if let Some(d) = seg.dead {
+            if seg.born >= d || d > head || cut >= d {
+                return Err(ErrCode::State);
+            }
+        }
+        if has_prev {
+            match prev_hi {
+                None => return Err(ErrCode::State),
+                Some(ph) => {
+                    if ph > seg.lo.as_str() {
+                        return Err(ErrCode::State);
+                    }
+                }
+            }
+        }
+        prev_hi = seg.hi.as_deref();
+        has_prev = true;
+
+        if let Some(last) = out.last_mut() {
+            if last.hi.as_deref() == Some(seg.lo.as_str()) && last.tag == seg.tag {
+                last.hi = seg.hi.clone();
+                if seg.origin < last.min_origin {
+                    last.min_origin = seg.origin;
+                }
+                if seg.origin > last.max_origin {
+                    last.max_origin = seg.origin;
+                }
+                last.seg_count += 1;
+                continue;
+            }
+        }
+
+        out.push(CoalescedSpan {
+            lo: seg.lo.clone(),
+            hi: seg.hi.clone(),
+            tag: seg.tag.clone(),
+            min_origin: seg.origin,
+            max_origin: seg.origin,
+            seg_count: 1,
+        });
+    }
+
+    Ok(out)
+}
+
+pub fn format_coalesce(
+    tenant: &str,
+    key: &str,
+    cut: i64,
+    spans: &[CoalescedSpan],
+) -> Result<String, ErrCode> {
+    let mut out = format!("COALESCE {tenant} {key} {cut} {}\n", spans.len());
+    if out.len() > MAX_OUTPUT_BYTES {
+        return Err(ErrCode::State);
+    }
+    for sp in spans {
+        let hi_s = sp.hi.as_deref().unwrap_or("inf");
+        let line = format!(
+            "M {} {} {} {} {} {}\n",
+            sp.lo, hi_s, sp.tag, sp.min_origin, sp.max_origin, sp.seg_count
+        );
+        if out.len() + line.len() > MAX_OUTPUT_BYTES {
+            return Err(ErrCode::State);
+        }
+        out.push_str(&line);
+    }
+    Ok(out)
+}
+
+fn min_hi<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(sa), Some(sb)) => Some(if sa <= sb { sa } else { sb }),
+    }
+}
+
+fn push_fk_violation(
+    out: &mut Vec<FkViolation>,
+    lo: &str,
+    hi: Option<&str>,
+    child_tag: &str,
+    parent_reason: &'static str,
+) {
+    if let Some(last) = out.last_mut() {
+        if last.hi.as_deref() == Some(lo)
+            && last.child_tag == child_tag
+            && last.parent_reason == parent_reason
+        {
+            last.hi = hi.map(str::to_owned);
+            return;
+        }
+    }
+    out.push(FkViolation {
+        lo: lo.to_owned(),
+        hi: hi.map(str::to_owned),
+        child_tag: child_tag.to_owned(),
+        parent_reason,
+    });
+}
+
+/// Compute minimal disjoint temporal foreign-key violations where a non-`HOLE`
+/// child interval is not covered by a non-`HOLE` parent interval.
+pub fn check_temporal_fk(child: &[CoalescedSpan], parent: &[CoalescedSpan]) -> Vec<FkViolation> {
+    let mut violations = Vec::new();
+    let mut p_idx = 0usize;
+
+    for c in child {
+        if c.tag == "HOLE" {
+            continue;
+        }
+        let mut cur_lo: &str = c.lo.as_str();
+        let c_hi = c.hi.as_deref();
+
+        while c_hi.is_none_or(|ch| cur_lo < ch) {
+            while p_idx < parent.len() && parent[p_idx].hi.as_deref().is_some_and(|ph| ph <= cur_lo)
+            {
+                p_idx += 1;
+            }
+            if p_idx >= parent.len() {
+                push_fk_violation(&mut violations, cur_lo, c_hi, &c.tag, "ABSENT");
+                break;
+            }
+            let p = &parent[p_idx];
+            if c_hi.is_some_and(|ch| p.lo.as_str() >= ch) {
+                push_fk_violation(&mut violations, cur_lo, c_hi, &c.tag, "ABSENT");
+                break;
+            }
+            if p.lo.as_str() > cur_lo {
+                push_fk_violation(
+                    &mut violations,
+                    cur_lo,
+                    Some(p.lo.as_str()),
+                    &c.tag,
+                    "ABSENT",
+                );
+                cur_lo = p.lo.as_str();
+                continue;
+            }
+            let seg_end = min_hi(c_hi, p.hi.as_deref());
+            if p.tag == "HOLE" {
+                push_fk_violation(&mut violations, cur_lo, seg_end, &c.tag, "HOLE");
+            }
+            if seg_end == c_hi {
+                break;
+            }
+            if let Some(next_lo) = seg_end {
+                cur_lo = next_lo;
+            } else {
+                break;
+            }
+        }
+    }
+
+    violations
+}
+
+pub fn format_fk_check(violations: &[FkViolation]) -> Result<String, ErrCode> {
+    if violations.is_empty() {
+        return Ok("OK\n".to_owned());
+    }
+    if violations.len() > MAX_FK_VIOLATIONS {
+        return Err(ErrCode::State);
+    }
+    let mut out = format!("VIOLATIONS {}\n", violations.len());
+    for v in violations {
+        let hi_s = v.hi.as_deref().unwrap_or("inf");
+        let line = format!("V {} {} {} {}\n", v.lo, hi_s, v.child_tag, v.parent_reason);
+        if out.len() + line.len() > MAX_OUTPUT_BYTES {
+            return Err(ErrCode::State);
+        }
+        out.push_str(&line);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(
+        born: i64,
+        dead: Option<i64>,
+        lo: &str,
+        hi: Option<&str>,
+        tag: &str,
+        origin: i64,
+    ) -> VisibleSeg {
+        VisibleSeg {
+            born,
+            dead,
+            lo: lo.to_owned(),
+            hi: hi.map(str::to_owned),
+            tag: tag.to_owned(),
+            origin,
+        }
+    }
+
+    fn span(lo: &str, hi: Option<&str>, tag: &str) -> CoalescedSpan {
+        CoalescedSpan {
+            lo: lo.to_owned(),
+            hi: hi.map(str::to_owned),
+            tag: tag.to_owned(),
+            min_origin: 1,
+            max_origin: 1,
+            seg_count: 1,
+        }
+    }
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn checked_event_index_boundaries() {
+        assert_eq!(checked_event_index(i64::MIN, 5), Err(ErrCode::State));
+        assert_eq!(checked_event_index(-1, 5), Err(ErrCode::State));
+        assert_eq!(checked_event_index(0, 5), Err(ErrCode::State));
+        assert_eq!(checked_event_index(1, 5), Ok(0));
+        assert_eq!(checked_event_index(5, 5), Ok(4));
+        assert_eq!(checked_event_index(6, 5), Err(ErrCode::State));
+        assert_eq!(checked_event_index(i64::MAX, 5), Err(ErrCode::State));
+        assert_eq!(checked_event_index(1, 0), Err(ErrCode::State));
+    }
+
+    #[test]
+    fn coalesce_merges_touching_same_tag_and_preserves_gaps_and_holes() {
+        let segs = vec![
+            seg(1, None, "2026-03-01", Some("2026-03-10"), "BLUE", 1),
+            seg(3, None, "2026-03-10", Some("2026-03-20"), "BLUE", 2),
+            seg(4, None, "2026-03-20", Some("2026-03-25"), "RED", 4),
+            seg(5, None, "2026-03-30", Some("2026-04-01"), "HOLE", 5),
+            seg(6, None, "2026-04-01", Some("9999-12-31"), "HOLE", 6),
+            seg(7, None, "9999-12-31", None, "GREEN", 7),
+        ];
+        let out = coalesce_segments(&segs, 7, 7).expect("valid coalesce");
+        assert_eq!(
+            out,
+            vec![
+                CoalescedSpan {
+                    lo: "2026-03-01".to_owned(),
+                    hi: Some("2026-03-20".to_owned()),
+                    tag: "BLUE".to_owned(),
+                    min_origin: 1,
+                    max_origin: 2,
+                    seg_count: 2,
+                },
+                CoalescedSpan {
+                    lo: "2026-03-20".to_owned(),
+                    hi: Some("2026-03-25".to_owned()),
+                    tag: "RED".to_owned(),
+                    min_origin: 4,
+                    max_origin: 4,
+                    seg_count: 1,
+                },
+                CoalescedSpan {
+                    lo: "2026-03-30".to_owned(),
+                    hi: Some("9999-12-31".to_owned()),
+                    tag: "HOLE".to_owned(),
+                    min_origin: 5,
+                    max_origin: 6,
+                    seg_count: 2,
+                },
+                CoalescedSpan {
+                    lo: "9999-12-31".to_owned(),
+                    hi: None,
+                    tag: "GREEN".to_owned(),
+                    min_origin: 7,
+                    max_origin: 7,
+                    seg_count: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_rejects_overlap_and_dead_past_head() {
+        let overlap = vec![
+            seg(1, None, "2026-03-01", Some("2026-03-15"), "BLUE", 1),
+            seg(2, None, "2026-03-10", Some("2026-03-20"), "RED", 2),
+        ];
+        assert_eq!(coalesce_segments(&overlap, 2, 2), Err(ErrCode::State));
+
+        let bad_dead = vec![seg(1, Some(5), "2026-03-01", Some("2026-03-15"), "BLUE", 1)];
+        assert_eq!(coalesce_segments(&bad_dead, 2, 4), Err(ErrCode::State));
+
+        let closed_at_cut = vec![seg(1, Some(2), "2026-03-01", Some("2026-03-15"), "BLUE", 1)];
+        assert_eq!(coalesce_segments(&closed_at_cut, 2, 3), Err(ErrCode::State));
+    }
+
+    #[test]
+    fn fk_check_covers_contained_overhangs_holes_and_inf() {
+        let parent = vec![
+            span("2026-03-05", Some("2026-03-10"), "GREEN"),
+            span("2026-03-10", Some("2026-03-15"), "HOLE"),
+            span("2026-03-20", Some("2026-04-01"), "RED"),
+        ];
+        let child = vec![
+            span("2026-03-01", Some("2026-04-10"), "BLUE"),
+            span("2026-05-01", None, "HOLE"),
+        ];
+        let viols = check_temporal_fk(&child, &parent);
+        assert_eq!(
+            viols,
+            vec![
+                FkViolation {
+                    lo: "2026-03-01".to_owned(),
+                    hi: Some("2026-03-05".to_owned()),
+                    child_tag: "BLUE".to_owned(),
+                    parent_reason: "ABSENT",
+                },
+                FkViolation {
+                    lo: "2026-03-10".to_owned(),
+                    hi: Some("2026-03-15".to_owned()),
+                    child_tag: "BLUE".to_owned(),
+                    parent_reason: "HOLE",
+                },
+                FkViolation {
+                    lo: "2026-03-15".to_owned(),
+                    hi: Some("2026-03-20".to_owned()),
+                    child_tag: "BLUE".to_owned(),
+                    parent_reason: "ABSENT",
+                },
+                FkViolation {
+                    lo: "2026-04-01".to_owned(),
+                    hi: Some("2026-04-10".to_owned()),
+                    child_tag: "BLUE".to_owned(),
+                    parent_reason: "ABSENT",
+                },
+            ]
+        );
+
+        let inf_parent = vec![span("2026-03-01", None, "GREEN")];
+        let inf_child = vec![span("2026-03-05", None, "BLUE")];
+        assert!(check_temporal_fk(&inf_child, &inf_parent).is_empty());
+
+        let finite_parent = vec![span("2026-03-01", Some("9999-12-31"), "GREEN")];
+        assert_eq!(
+            check_temporal_fk(&inf_child, &finite_parent),
+            vec![FkViolation {
+                lo: "9999-12-31".to_owned(),
+                hi: None,
+                child_tag: "BLUE".to_owned(),
+                parent_reason: "ABSENT",
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_coalesce_and_fk_commands_and_precedence() {
+        assert_eq!(
+            parse_args(&os_args(&["a.db", "fk-check", "t", "x", "x", "0"])),
+            Err(ErrCode::Usage)
+        );
+        assert_eq!(
+            parse_args(&os_args(&["a.db", "fk-check", "t", "x", "x", "99"])),
+            Err(ErrCode::Cut)
+        );
+        assert_eq!(
+            parse_args(&os_args(&[
+                "a.db",
+                "put-fk",
+                "t",
+                "r1",
+                "2026-03-10T00:00:00Z",
+                "x",
+                "2026-03-10",
+                "2026-03-10",
+                "BLUE",
+                "x",
+            ])),
+            Err(ErrCode::Range)
+        );
+        assert_eq!(
+            parse_args(&os_args(&[
+                "a.db",
+                "put-fk",
+                "t",
+                "r1",
+                "2026-03-10T00:00:00Z",
+                "x",
+                "2026-03-10",
+                "2026-03-20",
+                "BLUE",
+                "x",
+            ])),
+            Err(ErrCode::Usage)
+        );
+    }
 }

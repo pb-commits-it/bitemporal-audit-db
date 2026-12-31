@@ -36,19 +36,23 @@ use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OpenFlags, OptionalExtension};
 
 use crate::domain::{
-    check_live_disjoint, format_get_response, is_valid_date, is_valid_id, is_valid_stamp,
-    is_valid_tag, plan_patch, validate_and_format_history, validate_range, Command, ErrCode,
-    EventRow, LiveSeg, NewBirth, SegmentRow, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT,
-    MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL, MAX_TENANTS,
+    check_live_disjoint, check_temporal_fk, coalesce_segments, format_coalesce, format_fk_check,
+    format_get_response, is_valid_date, is_valid_id, is_valid_stamp, is_valid_tag, plan_patch,
+    validate_and_format_history, validate_event_fk_row, validate_range, validate_temporal_fk_row,
+    Command, ErrCode, EventFkRow, EventRow, LiveSeg, NewBirth, SegmentRow, TemporalFkRow,
+    VisibleSeg, MAX_EVENTS_TOTAL, MAX_LIVE_PER_TENANT, MAX_PUTS_PER_TENANT, MAX_SEGMENTS_TOTAL,
+    MAX_TENANTS,
 };
 
 const APP_ID_V1: i64 = 0x4254_4131;
 const USER_VERSION_V1: i64 = 1;
+const USER_VERSION_V2: i64 = 2;
 const PAGE_SIZE_V1: i64 = 4096;
 const MAX_PAGE_COUNT_V1: i64 = 4096;
 const MIN_SQLITE_VERSION_STRICT: i32 = 3_037_000;
 
 const V1_SQL: &str = include_str!("v1.sql");
+const V2_SQL: &str = include_str!("v2.sql");
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
 const O_NOFOLLOW: i32 = 0o400_000;
@@ -67,11 +71,12 @@ struct ExpectedSchema {
     triggers: BTreeMap<&'static str, (&'static str, &'static str)>,
 }
 
-fn expected_schema() -> Result<ExpectedSchema, ErrCode> {
-    let mut tables = BTreeMap::new();
-    let mut triggers = BTreeMap::new();
-
-    for raw_stmt in V1_SQL.trim().split("\n\n") {
+fn parse_schema_sql(
+    sql_block: &'static str,
+    tables: &mut BTreeMap<&'static str, &'static str>,
+    triggers: &mut BTreeMap<&'static str, (&'static str, &'static str)>,
+) -> Result<(), ErrCode> {
+    for raw_stmt in sql_block.trim().split("\n\n") {
         let stmt = raw_stmt.trim().trim_end_matches(';');
         if let Some(rest) = stmt.strip_prefix("CREATE TABLE ") {
             let name = rest.split_whitespace().next().ok_or(ErrCode::State)?;
@@ -88,9 +93,27 @@ fn expected_schema() -> Result<ExpectedSchema, ErrCode> {
             return Err(ErrCode::State);
         }
     }
+    Ok(())
+}
 
-    if tables.len() != 2 || triggers.len() != 4 {
-        return Err(ErrCode::State);
+fn expected_schema(user_version: i64) -> Result<ExpectedSchema, ErrCode> {
+    let mut tables = BTreeMap::new();
+    let mut triggers = BTreeMap::new();
+
+    parse_schema_sql(V1_SQL, &mut tables, &mut triggers)?;
+    match user_version {
+        USER_VERSION_V1 => {
+            if tables.len() != 2 || triggers.len() != 4 {
+                return Err(ErrCode::State);
+            }
+        }
+        USER_VERSION_V2 => {
+            parse_schema_sql(V2_SQL, &mut tables, &mut triggers)?;
+            if tables.len() != 4 || triggers.len() != 8 {
+                return Err(ErrCode::State);
+            }
+        }
+        _ => return Err(ErrCode::Format),
     }
     Ok(ExpectedSchema { tables, triggers })
 }
@@ -218,11 +241,12 @@ fn check_existing_regular_single_link(db: &str) -> Result<(), ErrCode> {
     Ok(())
 }
 
-fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), ErrCode> {
+fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<i64, ErrCode> {
     if query_pragma_i64(conn, "PRAGMA application_id;", true)? != APP_ID_V1 {
         return Err(ErrCode::Format);
     }
-    if query_pragma_i64(conn, "PRAGMA user_version;", true)? != USER_VERSION_V1 {
+    let user_version = query_pragma_i64(conn, "PRAGMA user_version;", true)?;
+    if user_version != USER_VERSION_V1 && user_version != USER_VERSION_V2 {
         return Err(ErrCode::Format);
     }
     if query_pragma_i64(conn, "PRAGMA page_size;", true)? != PAGE_SIZE_V1 {
@@ -249,7 +273,7 @@ fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), Er
         }
     }
 
-    let expected = expected_schema()?;
+    let expected = expected_schema(user_version)?;
     let mut stmt = conn
         .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
         .map_err(|e| map_sqlite_err(&e, true))?;
@@ -268,6 +292,8 @@ fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), Er
     let mut seen_core_triggers = BTreeMap::new();
     let mut autoindex_events = 0usize;
     let mut autoindex_segments = 0usize;
+    let mut autoindex_temporal_fks = 0usize;
+    let mut autoindex_event_fks = 0usize;
 
     for row in rows {
         let (obj_type, name, tbl_name, sql) = row.map_err(|e| map_sqlite_err(&e, true))?;
@@ -290,6 +316,16 @@ fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), Er
                     autoindex_events += 1;
                 } else if tbl_name == "segments" && name.starts_with("sqlite_autoindex_segments_") {
                     autoindex_segments += 1;
+                } else if user_version == USER_VERSION_V2
+                    && tbl_name == "temporal_fks"
+                    && name.starts_with("sqlite_autoindex_temporal_fks_")
+                {
+                    autoindex_temporal_fks += 1;
+                } else if user_version == USER_VERSION_V2
+                    && tbl_name == "event_fks"
+                    && name.starts_with("sqlite_autoindex_event_fks_")
+                {
+                    autoindex_event_fks += 1;
                 } else {
                     return Err(ErrCode::Format);
                 }
@@ -314,16 +350,19 @@ fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), Er
         }
     }
 
+    let expected_fk_indexes = usize::from(user_version == USER_VERSION_V2);
     if seen_tables.len() != expected.tables.len()
         || seen_core_triggers.len() != expected.triggers.len()
         || autoindex_events != 3
         || autoindex_segments != 1
+        || autoindex_temporal_fks != expected_fk_indexes
+        || autoindex_event_fks != expected_fk_indexes
     {
         return Err(ErrCode::Format);
     }
 
-    // Confirm STRICT flag on both core tables via PRAGMA table_list.
-    for tbl in ["events", "segments"] {
+    // Confirm STRICT flag on all core tables via PRAGMA table_list.
+    for &tbl in expected.tables.keys() {
         let pragma = format!("PRAGMA table_list('{tbl}');");
         let strict: i64 = conn
             .query_row(&pragma, [], |r| r.get::<_, i64>(5))
@@ -333,12 +372,14 @@ fn verify_format_and_schema(conn: &Connection, is_writer: bool) -> Result<(), Er
         }
     }
 
-    Ok(())
+    Ok(user_version)
 }
 
 fn check_tenant_head(conn: &Connection, tenant: &str) -> Result<i64, ErrCode> {
     let total_tenants: i64 = conn
-        .query_row("SELECT COUNT(DISTINCT tenant) FROM events", [], |r| r.get(0))
+        .query_row("SELECT COUNT(DISTINCT tenant) FROM events", [], |r| {
+            r.get(0)
+        })
         .map_err(|e| map_sqlite_err(&e, false))?;
     if total_tenants < 0 || total_tenants as usize > MAX_TENANTS {
         return Err(ErrCode::State);
@@ -424,7 +465,7 @@ fn cmd_init(db: &str) -> Result<String, ErrCode> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cmd_put(
+fn put_inner(
     db: &str,
     tenant: &str,
     request: &str,
@@ -433,6 +474,7 @@ fn cmd_put(
     lo: &str,
     hi: Option<&str>,
     tag: &str,
+    parent_key: Option<&str>,
 ) -> Result<String, ErrCode> {
     check_existing_regular_single_link(db)?;
 
@@ -447,13 +489,43 @@ fn cmd_put(
     configure_connection(&conn, true)?;
 
     let tx = TxGuard::begin(&conn, "BEGIN IMMEDIATE;", true)?;
-    verify_format_and_schema(&conn, true)?;
+    let mut user_version = verify_format_and_schema(&conn, true)?;
 
     let head = check_tenant_head(&conn, tenant)?;
 
     // Look up (tenant, request) idempotency key FIRST under the writer lock.
-    let existing: Option<(i64, String, String, String, Option<String>, String)> = conn
-        .query_row(
+    type ExistingPut = (
+        i64,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let existing: Option<ExistingPut> = if user_version == USER_VERSION_V2 {
+        conn.query_row(
+            "SELECT e.n, e.stamp, e.key, e.lo, e.hi, e.tag, ef.parent_key \
+             FROM events e \
+             LEFT JOIN event_fks ef ON e.tenant = ef.tenant AND e.n = ef.n \
+             WHERE e.tenant = ?1 AND e.request = ?2",
+            params![tenant, request],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(&e, false))?
+    } else {
+        conn.query_row(
             "SELECT n, stamp, key, lo, hi, tag FROM events WHERE tenant = ?1 AND request = ?2",
             params![tenant, request],
             |r| {
@@ -464,13 +536,16 @@ fn cmd_put(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    None,
                 ))
             },
         )
         .optional()
-        .map_err(|e| map_sqlite_err(&e, false))?;
+        .map_err(|e| map_sqlite_err(&e, false))?
+    };
 
-    if let Some((orig_n, orig_stamp, orig_key, orig_lo, orig_hi, orig_tag)) = existing {
+    if let Some((orig_n, orig_stamp, orig_key, orig_lo, orig_hi, orig_tag, orig_parent)) = existing
+    {
         if orig_n < 1
             || orig_n > head
             || !is_valid_stamp(&orig_stamp)
@@ -482,11 +557,19 @@ fn cmd_put(
         {
             return Err(ErrCode::State);
         }
+        let orig_fk = orig_parent.map(|parent_key| EventFkRow {
+            n: orig_n,
+            parent_key,
+        });
+        if let Some(ref efk) = orig_fk {
+            validate_event_fk_row(efk, &orig_key, head)?;
+        }
         let same = orig_stamp == stamp
             && orig_key == key
             && orig_lo == lo
             && orig_hi.as_deref() == hi
-            && orig_tag == tag;
+            && orig_tag == tag
+            && orig_fk.as_ref().map(|e| e.parent_key.as_str()) == parent_key;
         if same {
             // Commit clean read/recovery transaction (releases any recovered hot journal cleanly).
             tx.commit()?;
@@ -517,7 +600,9 @@ fn cmd_put(
 
     // Enforce tenant and per-tenant put LIMIT bounds.
     let total_tenants: i64 = conn
-        .query_row("SELECT COUNT(DISTINCT tenant) FROM events", [], |r| r.get(0))
+        .query_row("SELECT COUNT(DISTINCT tenant) FROM events", [], |r| {
+            r.get(0)
+        })
         .map_err(|e| map_sqlite_err(&e, false))?;
     if head == 0 && total_tenants as usize >= MAX_TENANTS {
         tx.rollback();
@@ -547,6 +632,18 @@ fn cmd_put(
     let old_live = fetch_live_segments(&conn, tenant, key)?;
     let n = head + 1;
     let (hits, births) = plan_patch(&old_live, lo, hi, tag, n)?;
+
+    // 0) On first put-fk against a v1 DB, atomically upgrade schema to v2 inside BEGIN IMMEDIATE.
+    if parent_key.is_some() && user_version == USER_VERSION_V1 {
+        conn.execute_batch(V2_SQL)
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        conn.execute_batch(&format!("PRAGMA user_version = {USER_VERSION_V2};"))
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        if verify_format_and_schema(&conn, true)? != USER_VERSION_V2 {
+            return Err(ErrCode::State);
+        }
+        user_version = USER_VERSION_V2;
+    }
 
     // 1) Append event T.
     let ev_inserted = conn
@@ -606,6 +703,95 @@ fn cmd_put(
 
     // 4) Pre-commit invariant checks (also bounds any stray tolerated trigger on segments).
     verify_post_write_invariants(&conn, tenant, key, n, &old_live, &hits, &births)?;
+
+    // 5) Persist put-fk bindings and enforce preventive temporal FKs on v2 DBs.
+    if let Some(pk) = parent_key {
+        let efk_ins = conn
+            .execute(
+                "INSERT INTO event_fks (tenant, n, parent_key) VALUES (?1, ?2, ?3)",
+                params![tenant, n, pk],
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        if efk_ins != 1 {
+            return Err(ErrCode::State);
+        }
+
+        let existing_edge: Option<i64> = conn
+            .query_row(
+                "SELECT created_at FROM temporal_fks \
+                 WHERE tenant = ?1 AND child_key = ?2 AND parent_key = ?3",
+                params![tenant, key, pk],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        match existing_edge {
+            None => {
+                let fk_ins = conn
+                    .execute(
+                        "INSERT INTO temporal_fks (tenant, child_key, parent_key, created_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![tenant, key, pk, n],
+                    )
+                    .map_err(|e| map_sqlite_err(&e, false))?;
+                if fk_ins != 1 {
+                    return Err(ErrCode::State);
+                }
+            }
+            Some(created_at) => {
+                if created_at < 1 || created_at >= n {
+                    return Err(ErrCode::State);
+                }
+            }
+        }
+    }
+
+    if user_version == USER_VERSION_V2 {
+        let efk_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM event_fks WHERE tenant = ?1 AND n = ?2",
+                params![tenant, n],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_err(&e, false))?;
+        let expected_efk = i64::from(parent_key.is_some());
+        if efk_count != expected_efk {
+            return Err(ErrCode::State);
+        }
+
+        let edges: Vec<TemporalFkRow> = {
+            let mut edge_stmt = conn
+                .prepare(
+                    "SELECT child_key, parent_key, created_at FROM temporal_fks \
+                     WHERE tenant = ?1 AND (child_key = ?2 OR parent_key = ?2) \
+                     ORDER BY child_key COLLATE BINARY ASC, parent_key COLLATE BINARY ASC",
+                )
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            let rows = edge_stmt
+                .query_map(params![tenant, key], |r| {
+                    Ok(TemporalFkRow {
+                        child_key: r.get(0)?,
+                        parent_key: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                })
+                .map_err(|e| map_sqlite_err(&e, false))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_err(&e, false))?
+        };
+
+        for edge in &edges {
+            validate_temporal_fk_row(edge, n)?;
+            let child_segs = fetch_visible_segments(&conn, tenant, &edge.child_key, n)?;
+            let parent_segs = fetch_visible_segments(&conn, tenant, &edge.parent_key, n)?;
+            let child_spans = coalesce_segments(&child_segs, n, n)?;
+            let parent_spans = coalesce_segments(&parent_segs, n, n)?;
+            if !check_temporal_fk(&child_spans, &parent_spans).is_empty() {
+                tx.rollback();
+                return Err(ErrCode::RefInt);
+            }
+        }
+    }
 
     tx.commit()?;
     Ok(format!("OK {n}\n"))
@@ -915,6 +1101,106 @@ fn cmd_history(db: &str, tenant: &str) -> Result<String, ErrCode> {
     validate_and_format_history(tenant, head, &events, &segments)
 }
 
+fn fetch_visible_segments(
+    conn: &Connection,
+    tenant: &str,
+    key: &str,
+    cut: i64,
+) -> Result<Vec<VisibleSeg>, ErrCode> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT born, dead, lo, hi, tag, origin FROM segments \
+             WHERE tenant = ?1 AND key = ?2 \
+               AND born <= ?3 AND (dead IS NULL OR ?3 < dead) \
+             ORDER BY lo COLLATE BINARY ASC, born ASC",
+        )
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let rows = stmt
+        .query_map(params![tenant, key, cut], |r| {
+            Ok(VisibleSeg {
+                born: r.get(0)?,
+                dead: r.get(1)?,
+                lo: r.get(2)?,
+                hi: r.get(3)?,
+                tag: r.get(4)?,
+                origin: r.get(5)?,
+            })
+        })
+        .map_err(|e| map_sqlite_err(&e, false))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| map_sqlite_err(&e, false))?);
+    }
+    Ok(out)
+}
+
+fn cmd_coalesce(db: &str, tenant: &str, key: &str, cut: i64) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, false)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+    if cut > head {
+        tx.rollback();
+        return Err(ErrCode::Future);
+    }
+
+    let segs = fetch_visible_segments(&conn, tenant, key, cut)?;
+    tx.rollback();
+
+    let spans = coalesce_segments(&segs, cut, head)?;
+    format_coalesce(tenant, key, cut, &spans)
+}
+
+fn cmd_fk_check(
+    db: &str,
+    tenant: &str,
+    child_key: &str,
+    parent_key: &str,
+    cut: i64,
+) -> Result<String, ErrCode> {
+    check_existing_regular_single_link(db)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db, flags).map_err(|e| {
+        if check_existing_regular_single_link(db) == Err(ErrCode::Format) {
+            ErrCode::Format
+        } else {
+            map_sqlite_err(&e, true)
+        }
+    })?;
+    configure_connection(&conn, false)?;
+
+    let tx = TxGuard::begin(&conn, "BEGIN DEFERRED;", true)?;
+    verify_format_and_schema(&conn, false)?;
+
+    let head = check_tenant_head(&conn, tenant)?;
+    if cut > head {
+        tx.rollback();
+        return Err(ErrCode::Future);
+    }
+
+    let child_segs = fetch_visible_segments(&conn, tenant, child_key, cut)?;
+    let parent_segs = fetch_visible_segments(&conn, tenant, parent_key, cut)?;
+    tx.rollback();
+
+    let child_spans = coalesce_segments(&child_segs, cut, head)?;
+    let parent_spans = coalesce_segments(&parent_segs, cut, head)?;
+    let violations = check_temporal_fk(&child_spans, &parent_spans);
+    format_fk_check(&violations)
+}
+
 pub fn execute(cmd: Command) -> Result<String, ErrCode> {
     match cmd {
         Command::Init { db } => cmd_init(&db),
@@ -927,7 +1213,7 @@ pub fn execute(cmd: Command) -> Result<String, ErrCode> {
             lo,
             hi,
             tag,
-        } => cmd_put(
+        } => put_inner(
             &db,
             &tenant,
             &request,
@@ -936,6 +1222,28 @@ pub fn execute(cmd: Command) -> Result<String, ErrCode> {
             &lo,
             hi.as_deref(),
             &tag,
+            None,
+        ),
+        Command::PutFk {
+            db,
+            tenant,
+            request,
+            stamp,
+            key,
+            lo,
+            hi,
+            tag,
+            parent_key,
+        } => put_inner(
+            &db,
+            &tenant,
+            &request,
+            &stamp,
+            &key,
+            &lo,
+            hi.as_deref(),
+            &tag,
+            Some(&parent_key),
         ),
         Command::Get {
             db,
@@ -945,5 +1253,18 @@ pub fn execute(cmd: Command) -> Result<String, ErrCode> {
             cut,
         } => cmd_get(&db, &tenant, &key, &day, cut),
         Command::History { db, tenant } => cmd_history(&db, &tenant),
+        Command::Coalesce {
+            db,
+            tenant,
+            key,
+            cut,
+        } => cmd_coalesce(&db, &tenant, &key, cut),
+        Command::FkCheck {
+            db,
+            tenant,
+            child_key,
+            parent_key,
+            cut,
+        } => cmd_fk_check(&db, &tenant, &child_key, &parent_key, cut),
     }
 }

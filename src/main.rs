@@ -1,5 +1,7 @@
 //! `bt-audit` CLI entrypoint: one positional command per process, fixed ASCII protocol.
 
+#![forbid(unsafe_code)]
+
 mod domain;
 mod store;
 
